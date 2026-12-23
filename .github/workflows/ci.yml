@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  LIN_VERSION: "0.20.2"
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lin 0.20.2 (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          LIN_NO_MODIFY_PATH=1 LIN_VERSION="$LIN_VERSION" curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+          echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+          echo "LIN_HOME=$HOME/.lin" >> "$GITHUB_ENV"
+
+      - name: Install Lin 0.20.2 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:LIN_NO_MODIFY_PATH = "1"
+          $env:LIN_VERSION = "0.20.2"
+          irm https://linlang-dev.github.io/lin/install.ps1 | iex
+          "$HOME\.lin\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "LIN_HOME=$HOME\.lin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Verify toolchain
+        run: lin --version
+
+      - name: Fetch dependencies
+        run: lin fetch .
+
+      - name: Format check
+        run: lin fmt --check .
+
+      - name: Type check
+        run: lin check --deny-warnings .
+
+      - name: Run tests
+        run: lin test --no-cache -v .
+
+      - name: Race tests
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --race -v .
+
+      - name: Pure-Lin boundary scan
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if grep -RIn --include='*.lin' -E 'import (std|core)\.ffi|@Extern|@Link|curl|stty' src/*.lin | grep -v '_test\.lin' | grep -q .; then
+            echo "forbidden ffi/extern marker found in non-test source" >&2
+            exit 1
+          fi

@@ -1,0 +1,846 @@
+//! Embedded single-file persistent KV store: Bitcask-style append-only log,
+//! in-memory hash index, CRC32C integrity, tail-truncation crash recovery, and
+//! online compaction via write-temp + atomic rename.
+//!
+//! Requires `BuildTarget.HAS_FS`. All operations on one `Kv` instance are
+//! serialized through an instance-level `Channel[Bool]` semaphore.
+
+@file:When(BuildTarget.HAS_FS)
+
+import std.fs
+import std.io
+
+/// Default maximum key size in bytes (4 KiB).
+pub const DEFAULT_MAX_KEY_BYTES: I64 = 4096
+
+/// Default maximum value size in bytes (16 MiB).
+pub const DEFAULT_MAX_VALUE_BYTES: I64 = 16_777_216
+
+/// Options configuring a `Kv` store instance.
+pub struct KvOptions {
+	pub maxKeyBytes: I64 = DEFAULT_MAX_KEY_BYTES
+	pub maxValueBytes: I64 = DEFAULT_MAX_VALUE_BYTES
+	pub readOnly: Bool = false
+}
+
+def KvOptions {
+	/// Returns default options (`maxKeyBytes = 4 KiB`, `maxValueBytes = 16 MiB`, writable).
+	pub fun Default() -> KvOptions {
+		KvOptions{}
+	}
+
+	/// Creates options with explicit key/value byte limits and read-write mode.
+	pub fun New(maxKeyBytes: I64, maxValueBytes: I64) -> KvOptions {
+		KvOptions{
+			maxKeyBytes: maxKeyBytes
+			maxValueBytes: maxValueBytes
+			readOnly: false
+		}
+	}
+
+	/// Creates read-only options with default limits.
+	pub fun ReadOnly() -> KvOptions {
+		KvOptions{ readOnly: true }
+	}
+
+	/// Validates that configured limits are sane.
+	pub fun Validate(self) -> Unit ! KvError {
+		if self.maxKeyBytes <= 0 {
+			return .Err(KvError.New(.InvalidConfig, "maxKeyBytes must be > 0"))
+		}
+		if self.maxValueBytes < 0 {
+			return .Err(KvError.New(.InvalidConfig, "maxValueBytes must be >= 0"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Location of a live value in the data log (value offset and byte length).
+pub struct RecordPos {
+	pub offset: I64
+	pub size: I64
+}
+
+struct KvState {
+	path: String
+	maxKeyBytes: I64
+	maxValueBytes: I64
+	readOnly: Bool
+	lock: Channel[Bool]
+	file: fs.File
+	readFile: ?fs.File
+	readFilePos: I64
+	index: Map[String, RecordPos]
+	endOffset: I64
+	filePos: I64
+	needsFlush: Bool
+	closed: Bool
+}
+
+/// Handle to one open single-file persistent KV store.
+pub struct Kv {
+	state: ^KvState
+}
+
+struct ScanResult {
+	pub index: Map[String, RecordPos]
+	pub endOffset: I64
+	pub needsTruncate: Bool
+}
+
+fun WrapIo(what: String, e: io.IoError) -> KvError {
+	KvError.New(.Io, what + ": " + e.ToString())
+}
+
+fun CloseFileQuiet(file: fs.File) {
+	var copy = file
+	copy.Close()
+}
+
+fun LockState(st: ^KvState) {
+	let sem = (*st).lock
+	_ = <-sem
+}
+
+fun UnlockState(st: ^KvState) {
+	let sem = (*st).lock
+	_ = sem.TrySend(true)
+}
+
+fun ValidateKeyBytes(key: Slice[U8], maxKeyBytes: I64) -> Unit ! KvError {
+	if key.Len() == 0 {
+		return .Err(KvError.New(.InvalidKey, "key must not be empty"))
+	}
+	if key.Len() > maxKeyBytes {
+		return .Err(KvError.New(.KeyTooLarge, "key is " + key.Len().ToString() + " bytes, max is " + maxKeyBytes.ToString()))
+	}
+	.Ok(.())
+}
+
+fun ValidateValueBytes(value: Slice[U8], maxValueBytes: I64) -> Unit ! KvError {
+	if value.Len() > maxValueBytes {
+		return .Err(KvError.New(.ValueTooLarge, "value is " + value.Len().ToString() + " bytes, max is " + maxValueBytes.ToString()))
+	}
+	.Ok(.())
+}
+
+/// Appends up to `want` bytes from `file` into `buf`, returning bytes actually read.
+/// Returns fewer than `want` only at EOF.
+fun ReadUpTo(var file: fs.File, buf: List[U8], want: I64) -> I64 ! KvError {
+	var got: I64 = 0
+	for got < want {
+		let need = want - got
+		let n = match file.Read(buf, need) {
+			.Ok(n) => n
+			.Err(e) => {
+				if e.kind == .Interrupted { continue }
+				return .Err(WrapIo("read failed", e))
+			}
+		}
+		if n <= 0 { break }
+		got += n
+	}
+	.Ok(got)
+}
+
+fun WriteAllFile(var file: fs.File, data: Slice[U8]) -> Unit ! KvError {
+	var written: I64 = 0
+	let total = data.Len()
+	for written < total {
+		let n = match file.Write(data[written..total]) {
+			.Ok(n) => n
+			.Err(e) => {
+				if e.kind == .Interrupted { continue }
+				return .Err(WrapIo("write failed", e))
+			}
+		}
+		if n <= 0 {
+			return .Err(KvError.New(.Io, "short write while appending record"))
+		}
+		written += n
+	}
+	.Ok(.())
+}
+
+fun SeekFile(var file: fs.File, offset: I64) -> Unit ! KvError {
+	match file.Seek(.Start(offset)) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(WrapIo("seek failed", e))
+	}
+}
+
+fun ReadAtOffset(var file: fs.File, offset: I64, size: I64) -> List[U8] ! KvError {
+	let out = List[U8].WithCapacity(size)
+	if size == 0 { return .Ok(out) }
+	try SeekFile(var file, offset)
+	let got = try ReadUpTo(var file, out, size)
+	if got != size {
+		return .Err(KvError.New(.Corrupt, "unexpected EOF reading value at offset " + offset.ToString()))
+	}
+	.Ok(out)
+}
+
+/// Scans the data log from offset 0, rebuilding the index. A truncated header or body
+/// at EOF marks `needsTruncate`; structural/CRC corruption returns `.Corrupt`.
+fun ScanExisting(var file: fs.File, maxKeyBytes: I64, maxValueBytes: I64) -> ScanResult ! KvError {
+	let index = Map[String, RecordPos].New()
+	// WORKAROUND(lin): Lin 0.20.2 `LinFsReadBytes` checks `errno != 0` instead of `ferror(fp)`
+	// after `fread`; on Linux glibc, reading at EOF on a fresh `"w+b"` stream can leave a
+	// spurious non-zero `errno` (e.g. `ENOTTY`). Measure `fileSize` first and never read past EOF.
+	let fileSize = match file.Seek(.End(0)) {
+		.Ok(sz) => sz
+		.Err(e) => return .Err(WrapIo("seek failed", e))
+	}
+	if fileSize <= 0 {
+		try SeekFile(var file, 0)
+		return .Ok(ScanResult{ index: index; endOffset: 0; needsTruncate: false })
+	}
+	let headerBuf = List[U8].WithCapacity(HEADER_SIZE)
+	let bodyBuf = List[U8].New()
+	let noBody: List[U8] = []
+	let noBodySlice = noBody.AsSlice()
+	try SeekFile(var file, 0)
+	var offset: I64 = 0
+	var validEnd: I64 = 0
+	var needsTruncate = false
+	for offset < fileSize {
+		headerBuf.Clear()
+		let headerAvail = fileSize - offset
+		let headerWant = if headerAvail < HEADER_SIZE { headerAvail } else { HEADER_SIZE }
+		let hn = try ReadUpTo(var file, headerBuf, headerWant)
+		if hn == 0 { break }
+		if hn < HEADER_SIZE {
+			needsTruncate = true
+			break
+		}
+		let headerSlice = headerBuf.AsSlice()
+		let hdr = match DecodeHeader(headerSlice) {
+			.Ok(h) => h
+			.Err(e) => return .Err(e)
+		}
+		if hdr.keyLen > maxKeyBytes {
+			return .Err(KvError.New(.Corrupt, "record key length " + hdr.keyLen.ToString() + " exceeds limit at offset " + offset.ToString()))
+		}
+		if hdr.valLen > maxValueBytes {
+			return .Err(KvError.New(.Corrupt, "record value length " + hdr.valLen.ToString() + " exceeds limit at offset " + offset.ToString()))
+		}
+		if hdr.keyLen == 0 && hdr.valLen == 0 && IsTombstone(hdr.flags) {
+			if !VerifyRecordCrc(headerSlice, noBodySlice, hdr.crc) {
+				return .Err(KvError.New(.Corrupt, "trailer crc mismatch at offset " + offset.ToString()))
+			}
+			offset += HEADER_SIZE
+			validEnd = offset
+			continue
+		}
+		if hdr.keyLen == 0 {
+			return .Err(KvError.New(.Corrupt, "record has empty key at offset " + offset.ToString()))
+		}
+		if IsTombstone(hdr.flags) && hdr.valLen != 0 {
+			return .Err(KvError.New(.Corrupt, "tombstone with non-empty value at offset " + offset.ToString()))
+		}
+		let bodyLen = hdr.keyLen + hdr.valLen
+		let bodyOffset = offset + HEADER_SIZE
+		let bodyAvail = fileSize - bodyOffset
+		if bodyAvail < bodyLen {
+			needsTruncate = true
+			break
+		}
+		bodyBuf.Clear()
+		let bn = try ReadUpTo(var file, bodyBuf, bodyLen)
+		if bn < bodyLen {
+			needsTruncate = true
+			break
+		}
+		let bodySlice = bodyBuf.AsSlice()
+		if !VerifyRecordCrc(headerSlice, bodySlice, hdr.crc) {
+			return .Err(KvError.New(.Corrupt, "crc mismatch at offset " + offset.ToString()))
+		}
+		let keyBytes = bodySlice[0..hdr.keyLen]
+		let key = String.FromBytes(keyBytes)
+		if IsTombstone(hdr.flags) {
+			_ = index.Delete(key)
+		} else {
+			let valueOffset = offset + HEADER_SIZE + hdr.keyLen
+			index.Set(key, RecordPos{ offset: valueOffset; size: hdr.valLen })
+		}
+		offset += RecordSize(hdr.keyLen, hdr.valLen)
+		validEnd = offset
+	}
+	.Ok(ScanResult{ index: index; endOffset: validEnd; needsTruncate: needsTruncate })
+}
+
+/// Rewrites the valid prefix `[0..validEnd)` into a temp file, then atomically replaces `path`.
+fun RewritePrefix(path: String, validEnd: I64) -> Unit ! KvError {
+	let tmp = path + ".trunc.tmp"
+	var src = match fs.File.Open(path) {
+		.Ok(f) => f
+		.Err(e) => return .Err(WrapIo("open failed during truncation", e))
+	}
+	var dst = match fs.File.Create(tmp) {
+		.Ok(f) => f
+		.Err(e) => {
+			CloseFileQuiet(src)
+			return .Err(WrapIo("create temp failed during truncation", e))
+		}
+	}
+	let buf = List[U8].WithCapacity(65536)
+	var remaining = validEnd
+	for remaining > 0 {
+		buf.Clear()
+		let want = if remaining > 65536 { 65536 } else { remaining }
+		let n = match ReadUpTo(var src, buf, want) {
+			.Ok(n) => n
+			.Err(e) => {
+				CloseFileQuiet(src)
+				CloseFileQuiet(dst)
+				_ = fs.Remove(tmp)
+				return .Err(e)
+			}
+		}
+		if n == 0 {
+			CloseFileQuiet(src)
+			CloseFileQuiet(dst)
+			_ = fs.Remove(tmp)
+			return .Err(KvError.New(.Corrupt, "unexpected EOF while truncating log"))
+		}
+		let bufSlice = buf.AsSlice()
+		let chunk = bufSlice[0..n]
+		match WriteAllFile(var dst, chunk) {
+			.Ok(_) => .()
+			.Err(e) => {
+				CloseFileQuiet(src)
+				CloseFileQuiet(dst)
+				_ = fs.Remove(tmp)
+				return .Err(e)
+			}
+		}
+		remaining -= n
+	}
+	match dst.Sync() {
+		.Ok(_) => .()
+		.Err(e) => {
+			CloseFileQuiet(src)
+			CloseFileQuiet(dst)
+			_ = fs.Remove(tmp)
+			return .Err(WrapIo("sync temp failed during truncation", e))
+		}
+	}
+	CloseFileQuiet(src)
+	CloseFileQuiet(dst)
+	match fs.Rename(tmp, path) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => {
+			_ = fs.Remove(tmp)
+			.Err(WrapIo("rename failed during truncation", e))
+		}
+	}
+}
+
+fun OpenReadWrite(path: String) -> fs.File ! KvError {
+	if fs.Exists(path) {
+		match fs.File.OpenWith(path, .{ read: true; write: true }) {
+			.Ok(f) => .Ok(f)
+			.Err(e) => .Err(WrapIo("open failed", e))
+		}
+	} else {
+		// File.Create is write-only (`wb`); a new store needs read+write so `Get` can read.
+		match fs.File.OpenWith(path, .{
+			read: true
+			write: true
+			create: true
+			truncate: true
+		}) {
+			.Ok(f) => .Ok(f)
+			.Err(e) => .Err(WrapIo("create failed", e))
+		}
+	}
+}
+
+pub fun OpenWith(path: String, opts: KvOptions) -> Kv ! KvError {
+	try opts.Validate()
+	if path.Len() == 0 { return .Err(KvError.New(.Io, "path must not be empty")) }
+	var file = if opts.readOnly {
+		match fs.File.Open(path) {
+			.Ok(f) => f
+			.Err(e) => return .Err(WrapIo("open failed", e))
+		}
+	} else {
+		try OpenReadWrite(path)
+	}
+	let scan = match ScanExisting(var file, opts.maxKeyBytes, opts.maxValueBytes) {
+		.Ok(s) => s
+		.Err(e) => {
+			CloseFileQuiet(file)
+			return .Err(e)
+		}
+	}
+	var endOffset = scan.endOffset
+	if scan.needsTruncate && !opts.readOnly {
+		CloseFileQuiet(file)
+		try RewritePrefix(path, endOffset)
+		file = try OpenReadWrite(path)
+		try SeekFile(var file, endOffset)
+	} else {
+		match SeekFile(var file, endOffset) {
+			.Ok(_) => .()
+			.Err(e) => {
+				CloseFileQuiet(file)
+				return .Err(e)
+			}
+		}
+	}
+	let sem = Channel[Bool].New(1)
+	_ = sem.TrySend(true)
+	let state = box KvState{
+		path: path
+		maxKeyBytes: opts.maxKeyBytes
+		maxValueBytes: opts.maxValueBytes
+		readOnly: opts.readOnly
+		lock: sem
+		file: file
+		readFile: .None
+		readFilePos: -1
+		index: scan.index
+		endOffset: endOffset
+		filePos: endOffset
+		needsFlush: false
+		closed: false
+	}
+	.Ok(Kv{ state: state })
+}
+
+/// Opens (or creates) a writable store at `path` with default limits.
+pub fun Open(path: String) -> Kv ! KvError {
+	OpenWith(path, KvOptions{})
+}
+
+fun HasLocked(st: ^KvState, key: String) -> Bool ! KvError {
+	if (*st).closed { return .Err(KvError.New(.Closed, "store is closed")) }
+	let keyBytes = key.Bytes()
+	try ValidateKeyBytes(keyBytes, (*st).maxKeyBytes)
+	let idx = (*st).index
+	.Ok(idx.Has(key))
+}
+
+fun CountLocked(st: ^KvState) -> I64 ! KvError {
+	if (*st).closed { return .Err(KvError.New(.Closed, "store is closed")) }
+	let idx = (*st).index
+	.Ok(idx.Len())
+}
+
+fun KeysLocked(st: ^KvState) -> List[String] ! KvError {
+	if (*st).closed { return .Err(KvError.New(.Closed, "store is closed")) }
+	let idx = (*st).index
+	.Ok(idx.Keys())
+}
+
+fun PutLocked(st: ^KvState, key: String, value: Slice[U8]) -> Unit ! KvError {
+	if (*st).closed { return .Err(KvError.New(.Closed, "store is closed")) }
+	if (*st).readOnly {
+		return .Err(KvError.New(.ReadOnly, "store was opened read-only"))
+	}
+	let keyBytes = key.Bytes()
+	try ValidateKeyBytes(keyBytes, (*st).maxKeyBytes)
+	try ValidateValueBytes(value, (*st).maxValueBytes)
+	let rec = EncodeRecord(0u8, keyBytes, value)
+	let recSlice = rec.AsSlice()
+	let offset = (*st).endOffset
+	var f = (*st).file
+	if (*st).filePos != offset {
+		match SeekFile(var f, offset) {
+			.Ok(_) => {
+				(*st).filePos = offset
+			}
+			.Err(e) => {
+				(*st).filePos = -1
+				return .Err(e)
+			}
+		}
+	}
+	match WriteAllFile(var f, recSlice) {
+		.Ok(_) => .()
+		.Err(e) => {
+			(*st).filePos = -1
+			return .Err(e)
+		}
+	}
+	(*st).filePos = offset + rec.Len()
+	(*st).endOffset = offset + rec.Len()
+	(*st).needsFlush = true
+	let valueOffset = offset + HEADER_SIZE + keyBytes.Len()
+	let idx = (*st).index
+	idx.Set(key, RecordPos{ offset: valueOffset; size: value.Len() })
+	.Ok(.())
+}
+
+fun CloseReadFileLocked(st: ^KvState) {
+	if let .Some(rf) = (*st).readFile {
+		CloseFileQuiet(rf)
+		(*st).readFile = .None
+		(*st).readFilePos = -1
+	}
+}
+
+fun EnsureReadFileLocked(st: ^KvState) -> fs.File ! KvError {
+	// WORKAROUND(lin): on Linux 0.20.2, reading from a `"w+b"`/`"r+b"` handle after writing
+	// fails inside `LinFsReadBytes` (`fs: read failed`). Always flush the writer and read
+	// through a dedicated `"rb"` handle.
+	if (*st).needsFlush && !(*st).readOnly {
+		var wf = (*st).file
+		match wf.Sync() {
+			.Ok(_) => {
+				(*st).needsFlush = false
+			}
+			.Err(e) => {
+				(*st).filePos = -1
+				return .Err(WrapIo("flush before read failed", e))
+			}
+		}
+	}
+	if (*st).readOnly { return .Ok((*st).file) }
+	if let .Some(rf) = (*st).readFile {
+		return .Ok(rf)
+	}
+	let rf = match fs.File.Open((*st).path) {
+		.Ok(f) => f
+		.Err(e) => return .Err(WrapIo("open read handle failed", e))
+	}
+	(*st).readFile = .Some(rf)
+	(*st).readFilePos = 0
+	.Ok(rf)
+}
+
+fun GetLocked(st: ^KvState, key: String) -> ?List[U8] ! KvError {
+	if (*st).closed { return .Err(KvError.New(.Closed, "store is closed")) }
+	let keyBytes = key.Bytes()
+	try ValidateKeyBytes(keyBytes, (*st).maxKeyBytes)
+	let idx = (*st).index
+	let pos = match idx.Get(key) {
+		.Some(p) => p
+		.None => return .Ok(.None)
+	}
+	if pos.size == 0 {
+		let empty: List[U8] = []
+		return .Ok(.Some(empty))
+	}
+	var rf = try EnsureReadFileLocked(st)
+	if (*st).readOnly {
+		if (*st).filePos != pos.offset {
+			match SeekFile(var rf, pos.offset) {
+				.Ok(_) => {
+					(*st).filePos = pos.offset
+				}
+				.Err(e) => {
+					(*st).filePos = -1
+					return .Err(e)
+				}
+			}
+		}
+	} else if (*st).readFilePos != pos.offset {
+		match SeekFile(var rf, pos.offset) {
+			.Ok(_) => {
+				(*st).readFilePos = pos.offset
+			}
+			.Err(e) => {
+				(*st).readFilePos = -1
+				return .Err(e)
+			}
+		}
+	}
+	let value = List[U8].WithCapacity(pos.size)
+	let got = try ReadUpTo(var rf, value, pos.size)
+	if got != pos.size {
+		if (*st).readOnly {
+			(*st).filePos = -1
+		} else {
+			(*st).readFilePos = -1
+		}
+		return .Err(KvError.New(.Corrupt, "unexpected EOF reading value at offset " + pos.offset.ToString()))
+	}
+	if (*st).readOnly {
+		(*st).filePos = pos.offset + pos.size
+	} else {
+		(*st).readFilePos = pos.offset + pos.size
+	}
+	.Ok(.Some(value))
+}
+
+fun DeleteLocked(st: ^KvState, key: String) -> Unit ! KvError {
+	if (*st).closed { return .Err(KvError.New(.Closed, "store is closed")) }
+	if (*st).readOnly {
+		return .Err(KvError.New(.ReadOnly, "store was opened read-only"))
+	}
+	let keyBytes = key.Bytes()
+	try ValidateKeyBytes(keyBytes, (*st).maxKeyBytes)
+	let rec = EncodeTombstone(keyBytes)
+	let recSlice = rec.AsSlice()
+	let offset = (*st).endOffset
+	var f = (*st).file
+	if (*st).filePos != offset {
+		match SeekFile(var f, offset) {
+			.Ok(_) => {
+				(*st).filePos = offset
+			}
+			.Err(e) => {
+				(*st).filePos = -1
+				return .Err(e)
+			}
+		}
+	}
+	match WriteAllFile(var f, recSlice) {
+		.Ok(_) => .()
+		.Err(e) => {
+			(*st).filePos = -1
+			return .Err(e)
+		}
+	}
+	(*st).filePos = offset + rec.Len()
+	(*st).endOffset = offset + rec.Len()
+	(*st).needsFlush = true
+	let idx = (*st).index
+	_ = idx.Delete(key)
+	.Ok(.())
+}
+
+fun SyncLocked(st: ^KvState) -> Unit ! KvError {
+	if (*st).closed { return .Err(KvError.New(.Closed, "store is closed")) }
+	if (*st).readOnly { return .Ok(.()) }
+	var f = (*st).file
+	match f.Sync() {
+		.Ok(_) => {
+			(*st).needsFlush = false
+			.Ok(.())
+		}
+		.Err(e) => .Err(WrapIo("sync failed", e))
+	}
+}
+
+fun CompactLocked(st: ^KvState) -> Unit ! KvError {
+	if (*st).closed { return .Err(KvError.New(.Closed, "store is closed")) }
+	if (*st).readOnly {
+		return .Err(KvError.New(.ReadOnly, "store was opened read-only"))
+	}
+	let path = (*st).path
+	let tmp = path + ".compact.tmp"
+	var dst = match fs.File.Create(tmp) {
+		.Ok(f) => f
+		.Err(e) => return .Err(WrapIo("create compact temp failed", e))
+	}
+	var src = match EnsureReadFileLocked(st) {
+		.Ok(f) => f
+		.Err(e) => {
+			CloseFileQuiet(dst)
+			_ = fs.Remove(tmp)
+			return .Err(e)
+		}
+	}
+	(*st).readFilePos = -1
+	let idx = (*st).index
+	let keys = idx.Keys()
+	let newIndex = Map[String, RecordPos].New()
+	var newOffset: I64 = 0
+	for key in keys {
+		let pos = match idx.Get(key) {
+			.Some(p) => p
+			.None => continue
+		}
+		let value = match ReadAtOffset(var src, pos.offset, pos.size) {
+			.Ok(v) => v
+			.Err(e) => {
+				CloseFileQuiet(dst)
+				_ = fs.Remove(tmp)
+				return .Err(e)
+			}
+		}
+		let keyBytes = key.Bytes()
+		let valueSlice = value.AsSlice()
+		let rec = EncodeRecord(0u8, keyBytes, valueSlice)
+		let recSlice = rec.AsSlice()
+		match WriteAllFile(var dst, recSlice) {
+			.Ok(_) => .()
+			.Err(e) => {
+				CloseFileQuiet(dst)
+				_ = fs.Remove(tmp)
+				return .Err(e)
+			}
+		}
+		let valueOffset = newOffset + HEADER_SIZE + keyBytes.Len()
+		newIndex.Set(key, RecordPos{ offset: valueOffset; size: pos.size })
+		newOffset += rec.Len()
+	}
+	let trailer = EncodeTrailer()
+	let trailerSlice = trailer.AsSlice()
+	match WriteAllFile(var dst, trailerSlice) {
+		.Ok(_) => .()
+		.Err(e) => {
+			CloseFileQuiet(dst)
+			_ = fs.Remove(tmp)
+			return .Err(e)
+		}
+	}
+	newOffset += trailer.Len()
+	match dst.Sync() {
+		.Ok(_) => .()
+		.Err(e) => {
+			CloseFileQuiet(dst)
+			_ = fs.Remove(tmp)
+			return .Err(WrapIo("sync compact temp failed", e))
+		}
+	}
+	CloseFileQuiet(dst)
+	// Close both handles before rename for Windows compatibility.
+	CloseReadFileLocked(st)
+	var old = (*st).file
+	old.Close()
+	match fs.Rename(tmp, path) {
+		.Ok(_) => .()
+		.Err(e) => {
+			_ = fs.Remove(tmp)
+			// Restore a usable handle on the original file.
+			match fs.File.OpenWith(path, .{ read: true; write: true }) {
+				.Ok(f) => {
+					(*st).file = f
+					var ff = (*st).file
+					_ = ff.Seek(.Start((*st).endOffset))
+					(*st).filePos = (*st).endOffset
+				}
+				.Err(_) => {
+					(*st).closed = true
+				}
+			}
+			return .Err(WrapIo("rename compact temp failed", e))
+		}
+	}
+	var newFile = match fs.File.OpenWith(path, .{ read: true; write: true }) {
+		.Ok(f) => f
+		.Err(e) => {
+			(*st).closed = true
+			return .Err(WrapIo("reopen after compact failed", e))
+		}
+	}
+	match newFile.Seek(.Start(newOffset)) {
+		.Ok(_) => .()
+		.Err(e) => {
+			CloseFileQuiet(newFile)
+			(*st).closed = true
+			return .Err(WrapIo("seek after compact failed", e))
+		}
+	}
+	(*st).file = newFile
+	(*st).index = newIndex
+	(*st).endOffset = newOffset
+	(*st).filePos = newOffset
+	(*st).needsFlush = false
+	.Ok(.())
+}
+
+def Kv {
+	/// Store path backing this instance.
+	pub fun Path(self) -> String {
+		(*self.state).path
+	}
+
+	/// Returns `true` after `Close` has been called.
+	pub fun IsClosed(self) -> Bool {
+		let st = self.state
+		LockState(st)
+		let closed = (*st).closed
+		UnlockState(st)
+		closed
+	}
+
+	/// Inserts or overwrites `key` with raw `value` bytes (appends to the data log).
+	pub fun Put(self, key: String, value: Slice[U8]) -> Unit ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = PutLocked(st, key, value)
+		UnlockState(st)
+		r
+	}
+
+	/// Inserts or overwrites `key` with the UTF-8 bytes of `value`.
+	pub fun PutString(self, key: String, value: String) -> Unit ! KvError {
+		let bytes = value.Bytes()
+		let st = self.state
+		LockState(st)
+		let r = PutLocked(st, key, bytes)
+		UnlockState(st)
+		r
+	}
+
+	/// Reads the latest value for `key`, or `.None` when absent.
+	pub fun Get(self, key: String) -> ?List[U8] ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = GetLocked(st, key)
+		UnlockState(st)
+		r
+	}
+
+	/// Returns `true` when `key` currently has a live value.
+	pub fun Has(self, key: String) -> Bool ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = HasLocked(st, key)
+		UnlockState(st)
+		r
+	}
+
+	/// Deletes `key` by appending a tombstone record (idempotent when already absent).
+	pub fun Delete(self, key: String) -> Unit ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = DeleteLocked(st, key)
+		UnlockState(st)
+		r
+	}
+
+	/// Number of live keys currently indexed.
+	pub fun Count(self) -> I64 ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = CountLocked(st)
+		UnlockState(st)
+		r
+	}
+
+	/// Snapshot list of live keys.
+	pub fun Keys(self) -> List[String] ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = KeysLocked(st)
+		UnlockState(st)
+		r
+	}
+
+	/// Flushes buffered writes and fsyncs where supported by the host runtime.
+	pub fun Sync(self) -> Unit ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = SyncLocked(st)
+		UnlockState(st)
+		r
+	}
+
+	/// Rewrites the data log with only live records, then atomically replaces the original file.
+	pub fun Compact(self) -> Unit ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = CompactLocked(st)
+		UnlockState(st)
+		r
+	}
+
+	/// Closes the underlying file handle. Idempotent.
+	pub fun Close(self) {
+		let st = self.state
+		LockState(st)
+		if !(*st).closed {
+			CloseReadFileLocked(st)
+			var f = (*st).file
+			f.Close()
+			(*st).closed = true
+		}
+		UnlockState(st)
+	}
+}

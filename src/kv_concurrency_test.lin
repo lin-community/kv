@@ -1,0 +1,190 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.path
+import std.testing
+import std.time
+
+fun KvConcPath(t: ^testing.Test, name: String) -> String {
+	let root = t.TempDir()
+	path.Path.New(root).Join(name + "-" + time.NowNanos().ToString()).ToString()
+}
+
+fun KvConcBytesEqString(bytes: List[U8], expected: String) -> Bool {
+	let b = expected.Bytes()
+	if bytes.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < bytes.Len() {
+		if bytes[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+@Test
+fun TestConcurrentMixedPutGetDelete(t: ^testing.Test) {
+	let p = KvConcPath(t, "concurrent.kv")
+	let store = match Open(p) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+	let workers: I64 = 8
+	let iters: I64 = 250
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workers {
+		let worker = w
+		let sharedStore = store
+		tasks.Push(spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < iters {
+				let ownKey = "w" + worker.ToString() + ":" + (i % 16).ToString()
+				let val = "val-" + worker.ToString() + "-" + i.ToString()
+				match sharedStore.PutString(ownKey, val) {
+					.Ok(_) => .()
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match sharedStore.Get(ownKey) {
+					.Ok(opt) => match opt {
+						.Some(bytes) => {
+							if !KvConcBytesEqString(bytes, val) {
+								ok = false
+							}
+						}
+						.None => {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				// Periodically delete this worker's private key and confirm removal.
+				if i % 7 == 0 {
+					match sharedStore.Delete(ownKey) {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+					match sharedStore.Get(ownKey) {
+						.Ok(opt) => match opt {
+							.Some(_) => {
+								ok = false
+							}
+							.None => .()
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				// Contend on one shared key across all workers with mixed Put/Get/Delete.
+				if i % 3 == 0 {
+					match sharedStore.PutString("shared", val) {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+				} else if i % 3 == 1 {
+					match sharedStore.Get("shared") {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+				} else {
+					match sharedStore.Delete("shared") {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				if i % 11 == 0 {
+					match sharedStore.Count() {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+					match sharedStore.Has(ownKey) {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				i += 1
+			}
+			if ok {
+				1
+			} else {
+				0
+			}
+		})
+		w += 1
+	}
+	var passed: I64 = 0
+	for task in tasks {
+		passed += task.Join()
+	}
+	t.Equal(passed, workers, "all 8 concurrent workers succeeded with zero errors")
+	// Store remains fully consistent after concurrent access.
+	let keysBefore = match store.Keys() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("Keys failed after concurrency: " + e.ToString())
+			List[String].New()
+		}
+	}
+	var verified = 0
+	for key in keysBefore {
+		match store.Get(key) {
+			.Ok(opt) => match opt {
+				.Some(_) => {
+					verified += 1
+				}
+				.None => t.Fail("live key disappeared after concurrency: " + key)
+			}
+			.Err(e) => t.Fail("Get failed after concurrency: " + e.ToString())
+		}
+	}
+	t.Equal(verified, keysBefore.Len(), "all reported live keys readable")
+	match store.Compact() {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("Compact after concurrency failed: " + e.ToString())
+	}
+	let countAfterCompact = match store.Count() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Count after compact failed: " + e.ToString())
+			0
+		}
+	}
+	t.Equal(countAfterCompact, keysBefore.Len(), "compact preserves live key count")
+	store.Close()
+	let reopened = match Open(p) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Reopen after concurrency failed: " + e.ToString())
+			return
+		}
+	}
+	let countAfterReopen = match reopened.Count() {
+		.Ok(c) => c
+		.Err(_) => 0
+	}
+	t.Equal(countAfterReopen, keysBefore.Len(), "reopen preserves live key count")
+	reopened.Close()
+	_ = fs.Remove(p)
+	_ = fs.Remove(p + ".compact.tmp")
+	_ = fs.Remove(p + ".trunc.tmp")
+}

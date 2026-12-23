@@ -1,0 +1,387 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS)
+
+import std.fs
+import std.path
+import std.testing
+import std.time
+
+fun KvAdvPath(t: ^testing.Test, name: String) -> String {
+	let root = t.TempDir()
+	path.Path.New(root).Join(name + "-" + time.NowNanos().ToString()).ToString()
+}
+
+fun KvAdvOk[T](t: ^testing.Test, r: T ! KvError, label: String) -> T {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": " + e.ToString())
+			panic "unreachable"
+		}
+	}
+}
+
+fun KvAdvErr[T](t: ^testing.Test, r: T ! KvError, label: String) -> KvError {
+	match r {
+		.Ok(_) => {
+			t.Fail(label + ": expected error but got Ok")
+			panic "unreachable"
+		}
+		.Err(e) => e
+	}
+}
+
+fun KvAdvBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		out.Push(bs[i])
+		i += 1
+	}
+	out
+}
+
+fun KvAdvRec(flags: U8, key: String, val: String) -> List[U8] {
+	let kb = KvAdvBytes(key)
+	let vb = KvAdvBytes(val)
+	let ks = kb.AsSlice()
+	let vs = vb.AsSlice()
+	EncodeRecord(flags, ks, vs)
+}
+
+fun KvAdvWrite(t: ^testing.Test, p: String, data: List[U8], label: String) {
+	let slice = data.AsSlice()
+	match fs.WriteBytes(p, slice) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail(label + ": " + e.ToString())
+	}
+}
+
+fun KvAdvRead(t: ^testing.Test, p: String, label: String) -> List[U8] {
+	match fs.ReadBytes(p) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(label + ": " + e.ToString())
+			[]
+		}
+	}
+}
+
+fun KvAdvSize(t: ^testing.Test, p: String, label: String) -> I64 {
+	match fs.Stat(p) {
+		.Ok(m) => m.size
+		.Err(e) => {
+			t.Fail(label + ": " + e.ToString())
+			0
+		}
+	}
+}
+
+fun KvAdvAppend(base: List[U8], extra: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(base.Len() + extra.Len())
+	out.AppendSlice(base.AsSlice())
+	out.AppendSlice(extra)
+	out
+}
+
+fun KvAdvConcat(a: List[U8], b: List[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(a.Len() + b.Len())
+	out.AppendSlice(a.AsSlice())
+	out.AppendSlice(b.AsSlice())
+	out
+}
+
+fun KvAdvRawHeader(flags: U8, keyLen: U32, valLen: U32) -> List[U8] {
+	let out: List[U8] = []
+	out.Push(MAGIC_0)
+	out.Push(MAGIC_1)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push(flags)
+	AppendU32LE(out, keyLen)
+	AppendU32LE(out, valLen)
+	out
+}
+
+fun KvAdvGetString(t: ^testing.Test, store: Kv, key: String) -> String {
+	match store.Get(key) {
+		.Ok(opt) => match opt {
+			.Some(bytes) => {
+				let bs = bytes.AsSlice()
+				String.FromBytes(bs)
+			}
+			.None => ""
+		}
+		.Err(e) => {
+			t.Fail("Get(" + key + ") failed: " + e.ToString())
+			""
+		}
+	}
+}
+
+fun KvAdvPut(t: ^testing.Test, store: Kv, key: String, value: String) {
+	match store.PutString(key, value) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("PutString(" + key + ") failed: " + e.ToString())
+	}
+}
+
+fun KvAdvDel(t: ^testing.Test, store: Kv, key: String) {
+	match store.Delete(key) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("Delete(" + key + ") failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestAdversarialCorruptCrcMidRecord(t: ^testing.Test) {
+	let r1 = KvAdvRec(0u8, "alpha", "one")
+	let r2 = KvAdvRec(0u8, "beta", "two")
+	let r3 = KvAdvRec(0u8, "gamma", "three")
+	let fileBytes = KvAdvConcat(KvAdvConcat(r1, r2), r3)
+	let p = KvAdvPath(t, "crc.kv")
+	KvAdvWrite(t, p, fileBytes, "write corruptible file")
+	let mut = List[U8].WithCapacity(fileBytes.Len())
+	mut.AppendSlice(fileBytes.AsSlice())
+	// Flip one bit in the value body of the middle record (offset r1 + header + keyLen).
+	let bodyOffset = r1.Len() + HEADER_SIZE + 4
+	mut[bodyOffset] = mut[bodyOffset] ^ 0x01u8
+	KvAdvWrite(t, p, mut, "write corrupted body")
+	let e = KvAdvErr(t, Open(p), "Open corrupt body")
+	t.Equal(e.kind, KvErrorKind.Corrupt, "flipped body CRC mismatch kind")
+	// Flip CRC field byte of the middle record header.
+	let mut2 = List[U8].WithCapacity(fileBytes.Len())
+	mut2.AppendSlice(fileBytes.AsSlice())
+	let crcOffset = r1.Len() + 2
+	mut2[crcOffset] = mut2[crcOffset] ^ 0xFFu8
+	KvAdvWrite(t, p, mut2, "write corrupted crc")
+	let e2 = KvAdvErr(t, Open(p), "Open corrupt crc field")
+	t.Equal(e2.kind, KvErrorKind.Corrupt, "corrupted CRC field kind")
+	// Corrupt record must not be silently truncated; original bytes stay untouched.
+	t.Equal(KvAdvSize(t, p, "size untouched"), mut2.Len(), "corrupt file not modified by failed open")
+}
+
+@Test
+fun TestAdversarialTruncatedHeaderRecovery(t: ^testing.Test) {
+	let p = KvAdvPath(t, "trunc_header.kv")
+	let store = KvAdvOk(t, Open(p), "Open")
+	KvAdvPut(t, store, "k1", "v1")
+	KvAdvPut(t, store, "k2", "v2")
+	store.Close()
+	let base = KvAdvRead(t, p, "read base")
+	let newRec = KvAdvRec(0u8, "k3", "v3")
+	let newSlice = newRec.AsSlice()
+	var part: I64 = 1
+	for part < HEADER_SIZE {
+		let broken = KvAdvAppend(base, newSlice[0..part])
+		KvAdvWrite(t, p, broken, "write partial header " + part.ToString())
+		let reopened = KvAdvOk(t, Open(p), "Open partial header " + part.ToString())
+		t.Equal(KvAdvOk(t, reopened.Count(), "count"), 2, "recover both keys for partial header " + part.ToString())
+		t.Equal(KvAdvGetString(t, reopened, "k1"), "v1", "k1 intact partial header " + part.ToString())
+		t.Equal(KvAdvGetString(t, reopened, "k2"), "v2", "k2 intact partial header " + part.ToString())
+		t.Assert(match reopened.Has("k3") {
+			.Ok(b) => !b
+			.Err(_) => false
+		}, "partial k3 absent")
+		reopened.Close()
+		t.Equal(KvAdvSize(t, p, "size after recovery"), base.Len(), "file truncated to valid prefix for header " + part.ToString())
+		t.Assert(!fs.Exists(p + ".trunc.tmp"), "trunc temp cleaned")
+		part += 1
+	}
+}
+
+@Test
+fun TestAdversarialTruncatedBodyRecovery(t: ^testing.Test) {
+	let p = KvAdvPath(t, "trunc_body.kv")
+	let store = KvAdvOk(t, Open(p), "Open")
+	KvAdvPut(t, store, "k1", "v1")
+	store.Close()
+	let base = KvAdvRead(t, p, "read base")
+	let rec = KvAdvRec(0u8, "bodykey", "0123456789")
+	let recSlice = rec.AsSlice()
+	let cuts: List[I64] = [HEADER_SIZE, HEADER_SIZE + 1, HEADER_SIZE + 3, rec.Len() - 1]
+	for cut in cuts {
+		let broken = KvAdvAppend(base, recSlice[0..cut])
+		KvAdvWrite(t, p, broken, "write partial body " + cut.ToString())
+		let reopened = KvAdvOk(t, Open(p), "Open partial body " + cut.ToString())
+		t.Equal(KvAdvOk(t, reopened.Count(), "count"), 1, "recover k1 for partial body " + cut.ToString())
+		t.Equal(KvAdvGetString(t, reopened, "k1"), "v1", "k1 intact partial body " + cut.ToString())
+		t.Assert(!(reopened.Has("bodykey").Ok() ?? true), "partial body key absent")
+		reopened.Close()
+		t.Equal(KvAdvSize(t, p, "size after recovery"), base.Len(), "body truncated to valid prefix cut " + cut.ToString())
+	}
+	// Read-only open must recover in memory without modifying the truncated file.
+	let broken = KvAdvAppend(base, recSlice[0..HEADER_SIZE + 2])
+	KvAdvWrite(t, p, broken, "write truncated for readonly")
+	let ro = KvAdvOk(t, OpenWith(p, KvOptions.ReadOnly()), "Open read-only truncated")
+	t.Equal(KvAdvGetString(t, ro, "k1"), "v1", "read-only recovers valid prefix in memory")
+	t.Equal(KvAdvSize(t, p, "read-only file untouched"), broken.Len(), "read-only open does not truncate file")
+	ro.Close()
+}
+
+@Test
+fun TestAdversarialDuplicateKeysOverwrite(t: ^testing.Test) {
+	let p = KvAdvPath(t, "dup.kv")
+	let store = KvAdvOk(t, Open(p), "Open")
+	KvAdvPut(t, store, "dup", "v1")
+	KvAdvPut(t, store, "dup", "v2")
+	KvAdvPut(t, store, "dup", "v3")
+	t.Equal(KvAdvGetString(t, store, "dup"), "v3", "latest overwrite wins")
+	store.Close()
+	let reopened = KvAdvOk(t, Open(p), "Reopen")
+	t.Equal(KvAdvGetString(t, reopened, "dup"), "v3", "reopen latest overwrite")
+	KvAdvOk(t, reopened.Compact(), "Compact")
+	t.Equal(KvAdvGetString(t, reopened, "dup"), "v3", "compact keeps latest overwrite")
+	t.Equal(KvAdvOk(t, reopened.Count(), "Count"), 1, "one live key after overwrite")
+	// 15 header + 3 key + 2 value + 15 trailer.
+	t.Equal(KvAdvSize(t, p, "size after compact"), 15 + 3 + 2 + 15, "compact removes obsolete overwrites")
+	reopened.Close()
+	let third = KvAdvOk(t, Open(p), "Reopen after compact")
+	t.Equal(KvAdvGetString(t, third, "dup"), "v3", "reopen compacted latest")
+	third.Close()
+}
+
+@Test
+fun TestAdversarialInvalidHeadersAndOversizedLengths(t: ^testing.Test) {
+	// Oversized declared key length is rejected as corruption, not truncated as a tail.
+	let p = KvAdvPath(t, "bad_header.kv")
+	let oversizedKey = KvAdvRawHeader(0u8, 5000u32, 0u32)
+	KvAdvWrite(t, p, oversizedKey, "write oversized keyLen")
+	let e1 = KvAdvErr(t, Open(p), "Open oversized keyLen")
+	t.Equal(e1.kind, KvErrorKind.Corrupt, "oversized keyLen kind")
+	// Oversized declared value length (over 16 MiB default) rejected.
+	let oversizedVal = KvAdvRawHeader(0u8, 1u32, 20_000_000u32)
+	KvAdvWrite(t, p, oversizedVal, "write oversized valLen")
+	let e2 = KvAdvErr(t, Open(p), "Open oversized valLen")
+	t.Equal(e2.kind, KvErrorKind.Corrupt, "oversized valLen kind")
+	// Bad magic.
+	let badMagic = KvAdvRawHeader(0u8, 1u32, 0u32)
+	badMagic[0] = 0x00u8
+	KvAdvWrite(t, p, badMagic, "write bad magic")
+	let e3 = KvAdvErr(t, Open(p), "Open bad magic")
+	t.Equal(e3.kind, KvErrorKind.Corrupt, "bad magic kind")
+	// Unsupported flags.
+	let badFlags = KvAdvRawHeader(0x02u8, 1u32, 0u32)
+	KvAdvWrite(t, p, badFlags, "write bad flags")
+	let e4 = KvAdvErr(t, Open(p), "Open bad flags")
+	t.Equal(e4.kind, KvErrorKind.Corrupt, "bad flags kind")
+	// Live record with empty key.
+	let emptyKeyRec = KvAdvRec(0u8, "", "v")
+	KvAdvWrite(t, p, emptyKeyRec, "write empty key live")
+	let e5 = KvAdvErr(t, Open(p), "Open empty key live")
+	t.Equal(e5.kind, KvErrorKind.Corrupt, "empty live key kind")
+	// Tombstone with non-empty value.
+	let badTomb = KvAdvRec(FLAG_TOMBSTONE, "k", "v")
+	KvAdvWrite(t, p, badTomb, "write bad tombstone")
+	let e6 = KvAdvErr(t, Open(p), "Open bad tombstone")
+	t.Equal(e6.kind, KvErrorKind.Corrupt, "tombstone non-empty value kind")
+	// Empty file opens cleanly as an empty store.
+	let p2 = KvAdvPath(t, "emptyfile.kv")
+	let empty: List[U8] = []
+	KvAdvWrite(t, p2, empty, "write empty file")
+	let emptyStore = KvAdvOk(t, Open(p2), "Open empty file")
+	t.Equal(KvAdvOk(t, emptyStore.Count(), "count"), 0, "empty file count 0")
+	emptyStore.Close()
+}
+
+@Test
+fun TestAdversarialTombstoneCompactAndReadOnly(t: ^testing.Test) {
+	let p = KvAdvPath(t, "tombstone.kv")
+	let store = KvAdvOk(t, Open(p), "Open")
+	var i: I64 = 0
+	for i < 20 {
+		KvAdvPut(t, store, "k" + i.ToString(), "value-" + i.ToString())
+		i += 1
+	}
+	i = 0
+	for i < 20 {
+		KvAdvDel(t, store, "k" + i.ToString())
+		i += 1
+	}
+	// Delete absent key is idempotent and still writes a valid tombstone record.
+	KvAdvDel(t, store, "ghost")
+	t.Equal(KvAdvOk(t, store.Count(), "count"), 0, "all keys deleted")
+	KvAdvOk(t, store.Compact(), "Compact all-deleted")
+	t.Equal(KvAdvOk(t, store.Count(), "count after compact"), 0, "count 0 after compact")
+	t.Equal(KvAdvSize(t, p, "size after compact"), HEADER_SIZE, "all-deleted compact leaves only trailer")
+	KvAdvPut(t, store, "fresh", "alive")
+	store.Close()
+	let reopened = KvAdvOk(t, Open(p), "Reopen after all-deleted compact")
+	t.Equal(KvAdvGetString(t, reopened, "fresh"), "alive", "write after empty compact works")
+	t.Assert(!(reopened.Has("ghost").Ok() ?? true), "ghost remains absent")
+	t.Assert(!(reopened.Has("k0").Ok() ?? true), "deleted k0 remains absent")
+	reopened.Close()
+
+	// Read-only instance: reads work, mutations return ReadOnly.
+	let ro = KvAdvOk(t, OpenWith(p, KvOptions.ReadOnly()), "Open readOnly")
+	t.Equal(KvAdvGetString(t, ro, "fresh"), "alive", "readOnly Get")
+	t.Equal(KvAdvOk(t, ro.Count(), "ro count"), 1, "readOnly Count")
+	t.Assert(ro.Has("fresh").Ok() ?? false, "readOnly Has")
+	match ro.Sync() {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("readOnly Sync should be a no-op: " + e.ToString())
+	}
+	let ePut = KvAdvErr(t, ro.PutString("fresh", "no"), "readOnly Put")
+	t.Equal(ePut.kind, KvErrorKind.ReadOnly, "readOnly Put kind")
+	let eDel = KvAdvErr(t, ro.Delete("fresh"), "readOnly Delete")
+	t.Equal(eDel.kind, KvErrorKind.ReadOnly, "readOnly Delete kind")
+	let eCompact = KvAdvErr(t, ro.Compact(), "readOnly Compact")
+	t.Equal(eCompact.kind, KvErrorKind.ReadOnly, "readOnly Compact kind")
+	ro.Close()
+	ro.Close()
+	t.Assert(ro.IsClosed(), "readOnly Close idempotent")
+
+	// Compact on an empty store leaves just the trailer and remains reopenable.
+	let pEmpty = KvAdvPath(t, "empty_compact.kv")
+	let es = KvAdvOk(t, Open(pEmpty), "Open empty")
+	KvAdvOk(t, es.Compact(), "Compact empty")
+	t.Equal(KvAdvSize(t, pEmpty, "empty compact size"), HEADER_SIZE, "empty compact size")
+	es.Close()
+	let es2 = KvAdvOk(t, Open(pEmpty), "Reopen empty compact")
+	t.Equal(KvAdvOk(t, es2.Count(), "count"), 0, "empty compact reopen count 0")
+	es2.Close()
+}
+
+@Test
+fun TestAdversarialBoundariesAndPathErrors(t: ^testing.Test) {
+	let p = KvAdvPath(t, "boundary.kv")
+	let opts = KvOptions{ maxKeyBytes: 1; maxValueBytes: 0; readOnly: false }
+	let store = KvAdvOk(t, OpenWith(p, opts), "Open boundary opts")
+	let empty: List[U8] = []
+	let emptySlice = empty.AsSlice()
+	let keyA = KvAdvBytes("a")
+	let keySlice = keyA.AsSlice()
+	match store.Put("a", emptySlice) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("Put key1/value0 failed: " + e.ToString())
+	}
+	t.Equal(KvAdvOk(t, store.Count(), "count"), 1, "boundary key/value accepted")
+	let one: List[U8] = [7u8]
+	let oneSlice = one.AsSlice()
+	let valErr = KvAdvErr(t, store.Put("a", oneSlice), "value 1 over max 0")
+	t.Equal(valErr.kind, KvErrorKind.ValueTooLarge, "maxValueBytes=0 rejects 1 byte")
+	let keyErr = KvAdvErr(t, store.PutString("ab", ""), "key 2 over max 1")
+	t.Equal(keyErr.kind, KvErrorKind.KeyTooLarge, "maxKeyBytes=1 rejects 2 bytes")
+	let getEmptyKey = KvAdvErr(t, store.Get(""), "Get empty key")
+	t.Equal(getEmptyKey.kind, KvErrorKind.InvalidKey, "Get empty key kind")
+	let delEmptyKey = KvAdvErr(t, store.Delete(""), "Delete empty key")
+	t.Equal(delEmptyKey.kind, KvErrorKind.InvalidKey, "Delete empty key kind")
+	let hasEmptyKey = KvAdvErr(t, store.Has(""), "Has empty key")
+	t.Equal(hasEmptyKey.kind, KvErrorKind.InvalidKey, "Has empty key kind")
+	store.Close()
+
+	// Path errors: missing parent, directory path, empty path, read-only missing file.
+	let root = t.TempDir()
+	let missingParent = path.Path.New(root).Join("no_such_dir").Join("store.kv").ToString()
+	let eMissing = KvAdvErr(t, Open(missingParent), "Open missing parent")
+	t.Equal(eMissing.kind, KvErrorKind.Io, "missing parent kind Io")
+	let eDir = KvAdvErr(t, Open(root), "Open directory path")
+	t.Equal(eDir.kind, KvErrorKind.Io, "directory path kind Io")
+	let eEmptyPath = KvAdvErr(t, Open(""), "Open empty path")
+	t.Equal(eEmptyPath.kind, KvErrorKind.Io, "empty path kind Io")
+	let missingRo = path.Path.New(root).Join("missing_ro.kv").ToString()
+	let eRo = KvAdvErr(t, OpenWith(missingRo, KvOptions.ReadOnly()), "Open readOnly missing")
+	t.Equal(eRo.kind, KvErrorKind.Io, "readOnly missing kind Io")
+}

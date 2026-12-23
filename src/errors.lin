@@ -1,0 +1,54 @@
+//! Structured errors for the `kv` embedded persistent store.
+
+/// Error category returned by `kv` APIs.
+pub enum KvErrorKind {
+	InvalidKey
+	KeyTooLarge
+	ValueTooLarge
+	Corrupt
+	Closed
+	ReadOnly
+	Io
+	InvalidConfig
+}
+
+def KvErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidKey => "invalid key"
+			.KeyTooLarge => "key too large"
+			.ValueTooLarge => "value too large"
+			.Corrupt => "corrupt record"
+			.Closed => "store closed"
+			.ReadOnly => "read-only store"
+			.Io => "io error"
+			.InvalidConfig => "invalid config"
+		}
+	}
+}
+
+/// Structured error returned by every fallible `kv` operation.
+pub struct KvError {
+	pub kind: KvErrorKind
+	pub message: String
+}
+
+def KvError {
+	/// Creates an error with an explicit kind and human-readable message.
+	pub fun New(kind: KvErrorKind, message: String) -> KvError {
+		KvError{ kind: kind; message: message }
+	}
+
+	/// Returns the structured error kind.
+	pub fun Kind(self) -> KvErrorKind {
+		self.kind
+	}
+}
+
+/// Returns a single-line diagnostic prefixed with `"kv: "`.
+def KvError: ToString {
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return "kv: " + self.kind.ToString() }
+		"kv: " + self.kind.ToString() + ": " + self.message
+	}
+}

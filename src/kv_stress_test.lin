@@ -1,0 +1,201 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS)
+
+import std.fs
+import std.path
+import std.testing
+import std.time
+
+fun KvStressPath(t: ^testing.Test, name: String) -> String {
+	let root = t.TempDir()
+	path.Path.New(root).Join(name + "-" + time.NowNanos().ToString()).ToString()
+}
+
+fun KvStressKey(i: I64) -> String {
+	"k" + i.ToString()
+}
+
+fun KvStressValue(i: I64) -> String {
+	"v" + i.ToString() + ":" + (i * 7919 % 1000003).ToString()
+}
+
+fun KvStressNext(seed: U64) -> U64 {
+	seed * 6364136223846793005 as U64 + 1442695040888963407 as U64
+}
+
+fun KvStressPut(t: ^testing.Test, store: Kv, key: String, value: String) {
+	match store.PutString(key, value) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("PutString(" + key + ") failed: " + e.ToString())
+	}
+}
+
+fun KvStressDel(t: ^testing.Test, store: Kv, key: String) {
+	match store.Delete(key) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("Delete(" + key + ") failed: " + e.ToString())
+	}
+}
+
+fun KvStressGetString(t: ^testing.Test, store: Kv, key: String) -> ?String {
+	match store.Get(key) {
+		.Ok(opt) => match opt {
+			.Some(bytes) => {
+				let bs = bytes.AsSlice()
+				.Some(String.FromBytes(bs))
+			}
+			.None => .None
+		}
+		.Err(e) => {
+			t.Fail("Get(" + key + ") failed: " + e.ToString())
+			.None
+		}
+	}
+}
+
+fun KvStressTruncateTail(t: ^testing.Test, p: String, removeBytes: I64, label: String) {
+	let raw = match fs.ReadBytes(p) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(label + ": read failed: " + e.ToString())
+			return
+		}
+	}
+	if raw.Len() <= removeBytes {
+		t.Fail(label + ": file too small to truncate")
+		return
+	}
+	let cut = raw.Len() - removeBytes
+	let rawSlice = raw.AsSlice()
+	let trimmed = rawSlice[0..cut]
+	match fs.WriteBytes(p, trimmed) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail(label + ": write truncated failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestStress50kCompactTruncateRecover(t: ^testing.Test) {
+	// 50,000 writes -> randomly delete 50% -> Compact() -> simulate 7-byte tail truncation
+	// crash recovery -> reopen and verify all 25,000 surviving keys byte-for-byte.
+	let p = KvStressPath(t, "stress50k.kv")
+	let store = match Open(p) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+	let total: I64 = 50000
+	let half: I64 = 25000
+	var i: I64 = 0
+	for i < total {
+		KvStressPut(t, store, KvStressKey(i), KvStressValue(i))
+		i += 1
+	}
+	match store.Count() {
+		.Ok(c) => t.Equal(c, total, "50000 keys after writes")
+		.Err(e) => t.Fail("Count failed: " + e.ToString())
+	}
+	// Deterministic Fisher-Yates shuffle using an LCG; delete first 25,000 keys.
+	let order: List[I64] = []
+	i = 0
+	for i < total {
+		order.Push(i)
+		i += 1
+	}
+	var seed: U64 = 0x9E3779B97F4A7C15 as U64
+	var n: I64 = total - 1
+	for n > 0 {
+		seed = KvStressNext(seed)
+		let j = ((seed >> 17) % (n + 1) as U64) as I64
+		let tmp = order[n]
+		order[n] = order[j]
+		order[j] = tmp
+		n -= 1
+	}
+	let deleted = List[Bool].WithCapacity(total)
+	i = 0
+	for i < total {
+		deleted.Push(false)
+		i += 1
+	}
+	var d: I64 = 0
+	for d < half {
+		let idx = order[d]
+		deleted[idx] = true
+		KvStressDel(t, store, KvStressKey(idx))
+		d += 1
+	}
+	match store.Count() {
+		.Ok(c) => t.Equal(c, half, "25000 live keys after deleting half")
+		.Err(e) => t.Fail("Count failed: " + e.ToString())
+	}
+	match store.Compact() {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("Compact failed: " + e.ToString())
+	}
+	store.Close()
+	let beforeTruncate = match fs.Stat(p) {
+		.Ok(m) => m.size
+		.Err(e) => {
+			t.Fail("stat failed: " + e.ToString())
+			0
+		}
+	}
+	KvStressTruncateTail(t, p, 7, "compact tail-7 truncation")
+	let reopened = match Open(p) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Reopen after truncation failed: " + e.ToString())
+			return
+		}
+	}
+	match reopened.Count() {
+		.Ok(c) => t.Equal(c, half, "25000 keys recovered after tail truncation")
+		.Err(e) => t.Fail("Count recovered failed: " + e.ToString())
+	}
+	var verified: I64 = 0
+	var missingDeleted: I64 = 0
+	i = 0
+	for i < total {
+		let key = KvStressKey(i)
+		if deleted[i] {
+			match reopened.Has(key) {
+				.Ok(false) => {
+					missingDeleted += 1
+				}
+				.Ok(true) => t.Fail("deleted key revived: " + key)
+				.Err(e) => t.Fail("Has failed: " + e.ToString())
+			}
+		} else {
+			let expected = KvStressValue(i)
+			match KvStressGetString(t, reopened, key) {
+				.Some(v) => {
+					if v != expected {
+						t.Fail("value mismatch for " + key + ": got " + v + " expected " + expected)
+					} else {
+						verified += 1
+					}
+				}
+				.None => t.Fail("live key missing after recovery: " + key)
+			}
+		}
+		i += 1
+	}
+	t.Equal(verified, half, "all 25000 live keys intact and equal")
+	t.Equal(missingDeleted, half, "all 25000 deleted keys remain absent")
+	// Recovery removed the incomplete compact trailer bytes (8 bytes left from 15-byte trailer).
+	let afterRecovery = match fs.Stat(p) {
+		.Ok(m) => m.size
+		.Err(_) => 0
+	}
+	t.Equal(afterRecovery, beforeTruncate - HEADER_SIZE, "recovery truncated to last complete record")
+	// Store remains writable after recovery.
+	KvStressPut(t, reopened, "after-recovery", "ok")
+	let tail = KvStressGetString(t, reopened, "after-recovery")
+	match tail {
+		.Some(v) => t.Equal(v, "ok", "write after recovery")
+		.None => t.Fail("write after recovery missing")
+	}
+	reopened.Close()
+}

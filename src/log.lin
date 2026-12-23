@@ -1,0 +1,135 @@
+//! Sans-IO append-only record codec for the `kv` write-ahead log.
+//!
+//! Wire format (little-endian):
+//! `[magic:2][crc32c:4][flags:1][keyLen:4][valLen:4][key][val]`
+//! - `magic` is the two bytes `0x4B 0x56` (`"KV"`).
+//! - `crc32c` is Castagnoli CRC32C over `[flags..val]` (bytes after the magic and CRC fields).
+//! - `flags` bit 0 (`0x01`) marks a tombstone; all other bits are reserved and rejected.
+//! - A tombstone with `keyLen == 0` and `valLen == 0` is an internal end-of-compaction
+//!   trailer sentinel and is ignored when rebuilding the index.
+
+/// Size in bytes of the fixed record header.
+pub const HEADER_SIZE: I64 = 15
+
+/// Record magic byte 0 (`'K'`).
+pub const MAGIC_0: U8 = 0x4Bu8
+
+/// Record magic byte 1 (`'V'`).
+pub const MAGIC_1: U8 = 0x56u8
+
+/// Flag bit marking a delete tombstone.
+pub const FLAG_TOMBSTONE: U8 = 0x01u8
+
+/// Decoded fixed header of one log record.
+pub struct RecordHeader {
+	pub crc: U32
+	pub flags: U8
+	pub keyLen: I64
+	pub valLen: I64
+}
+
+/// Returns total encoded size for a record with `keyLen` key bytes and `valLen` value bytes.
+pub fun RecordSize(keyLen: I64, valLen: I64) -> I64 {
+	HEADER_SIZE + keyLen + valLen
+}
+
+/// Returns `true` when `flags` marks a tombstone record.
+pub fun IsTombstone(flags: U8) -> Bool {
+	flags & FLAG_TOMBSTONE != 0u8
+}
+
+/// Returns `true` when `header` is the internal empty-key tombstone trailer written by `Compact`.
+pub fun IsTrailerHeader(header: RecordHeader) -> Bool {
+	header.flags == FLAG_TOMBSTONE && header.keyLen == 0 && header.valLen == 0
+}
+
+/// Reads a little-endian `U32` from `bytes[off..off+4]`.
+pub fun ReadU32LE(bytes: Slice[U8], off: I64) -> U32 {
+	bytes[off] as U32 | bytes[off + 1] as U32 << 8 | bytes[off + 2] as U32 << 16 | bytes[off + 3] as U32 << 24
+}
+
+/// Writes a little-endian `U32` into `out[off..off+4]`.
+pub fun WriteU32LE(out: List[U8], off: I64, value: U32) {
+	out[off] = (value & 0xFFu32) as U8
+	out[off + 1] = (value >> 8 & 0xFFu32) as U8
+	out[off + 2] = (value >> 16 & 0xFFu32) as U8
+	out[off + 3] = (value >> 24 & 0xFFu32) as U8
+}
+
+/// Appends a little-endian `U32` to `out`.
+pub fun AppendU32LE(out: List[U8], value: U32) {
+	out.Push((value & 0xFFu32) as U8)
+	out.Push((value >> 8 & 0xFFu32) as U8)
+	out.Push((value >> 16 & 0xFFu32) as U8)
+	out.Push((value >> 24 & 0xFFu32) as U8)
+}
+
+/// Encodes one complete log record with a CRC32C checksum over `[flags..value]`.
+pub fun EncodeRecord(flags: U8, key: Slice[U8], value: Slice[U8]) -> List[U8] {
+	let keyLen = key.Len()
+	let valLen = value.Len()
+	let total = RecordSize(keyLen, valLen)
+	let out = List[U8].WithCapacity(total)
+	out.Push(MAGIC_0)
+	out.Push(MAGIC_1)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push(0u8)
+	out.Push(flags)
+	AppendU32LE(out, keyLen as U32)
+	AppendU32LE(out, valLen as U32)
+	out.AppendSlice(key)
+	out.AppendSlice(value)
+	let encoded = out.AsSlice()
+	let meta = encoded[6..encoded.Len()]
+	let crc = Crc32c(meta)
+	WriteU32LE(out, 2, crc)
+	out
+}
+
+/// Encodes a delete tombstone record for non-empty `key`.
+pub fun EncodeTombstone(key: Slice[U8]) -> List[U8] {
+	let empty: List[U8] = []
+	let emptySlice = empty.AsSlice()
+	EncodeRecord(FLAG_TOMBSTONE, key, emptySlice)
+}
+
+/// Encodes the internal empty-key compaction trailer sentinel.
+pub fun EncodeTrailer() -> List[U8] {
+	let empty: List[U8] = []
+	let emptySlice = empty.AsSlice()
+	EncodeRecord(FLAG_TOMBSTONE, emptySlice, emptySlice)
+}
+
+/// Decodes and structurally validates a fixed 15-byte record header.
+pub fun DecodeHeader(header: Slice[U8]) -> RecordHeader ! KvError {
+	if header.Len() < HEADER_SIZE {
+		return .Err(KvError.New(.Corrupt, "truncated record header"))
+	}
+	if header[0] != MAGIC_0 || header[1] != MAGIC_1 {
+		return .Err(KvError.New(.Corrupt, "bad record magic"))
+	}
+	let crc = ReadU32LE(header, 2)
+	let flags = header[6]
+	if flags & 0xFEu8 != 0u8 {
+		return .Err(KvError.New(.Corrupt, "unsupported record flags"))
+	}
+	let keyLen = ReadU32LE(header, 7) as I64
+	let valLen = ReadU32LE(header, 11) as I64
+	.Ok(RecordHeader{
+		crc: crc
+		flags: flags
+		keyLen: keyLen
+		valLen: valLen
+	})
+}
+
+/// Recomputes the record CRC32C over `header[6..15]` followed by `body` and compares to the header.
+pub fun VerifyRecordCrc(header: Slice[U8], body: Slice[U8], expected: U32) -> Bool {
+	if header.Len() < HEADER_SIZE { return false }
+	let meta = header[6..HEADER_SIZE]
+	let partial = Crc32cUpdate(0u32, meta)
+	let actual = Crc32cUpdate(partial, body)
+	actual == expected
+}

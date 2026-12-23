@@ -1,0 +1,149 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS)
+
+import std.fs
+import std.os
+import std.path
+import std.testing
+import std.time
+
+fun KvBenchPath(tag: String) -> String {
+	let name = "kv-bench-" + tag + "-" + time.NowNanos().ToString() + ".kv"
+	path.Path.New(os.TempDir()).Join(name).ToString()
+}
+
+fun KvBenchOpen(path: String) -> Kv {
+	match Open(path) {
+		.Ok(s) => s
+		.Err(e) => panic ("kv bench open failed: " + e.ToString())
+	}
+}
+
+fun KvBenchBytes(n: I64, seed: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push((seed + i % 251) as U8)
+		i += 1
+	}
+	out
+}
+
+fun KvBenchCleanup(store: Kv, path: String) {
+	store.Close()
+	_ = fs.Remove(path)
+	_ = fs.Remove(path + ".compact.tmp")
+	_ = fs.Remove(path + ".trunc.tmp")
+}
+
+@Bench
+fun BenchPut1KB(b: ^testing.Bench) {
+	let p = KvBenchPath("put1k")
+	let store = KvBenchOpen(p)
+	let value = KvBenchBytes(1024, 17)
+	let valueSlice = value.AsSlice()
+	let key = "bench-key"
+	b.SetBytes(1024)
+	b.Iter(() => {
+		match store.Put(key, valueSlice) {
+			.Ok(_) => b.Keep(true)
+			.Err(e) => panic ("BenchPut1KB failed: " + e.ToString())
+		}
+	})
+	KvBenchCleanup(store, p)
+}
+
+@Bench
+fun BenchGet1KB(b: ^testing.Bench) {
+	let p = KvBenchPath("get1k")
+	let store = KvBenchOpen(p)
+	let value = KvBenchBytes(1024, 17)
+	let valueSlice = value.AsSlice()
+	let key = "bench-key"
+	match store.Put(key, valueSlice) {
+		.Ok(_) => .()
+		.Err(e) => panic ("BenchGet1KB setup put failed: " + e.ToString())
+	}
+	b.SetBytes(1024)
+	b.Iter(() => {
+		match store.Get(key) {
+			.Ok(opt) => match opt {
+				.Some(bytes) => b.Keep(bytes.Len())
+				.None => panic "BenchGet1KB: key disappeared"
+			}
+			.Err(e) => panic ("BenchGet1KB failed: " + e.ToString())
+		}
+	})
+	KvBenchCleanup(store, p)
+}
+
+@Bench
+fun BenchPutSmall64B(b: ^testing.Bench) {
+	let p = KvBenchPath("put64")
+	let store = KvBenchOpen(p)
+	let value = KvBenchBytes(64, 9)
+	let valueSlice = value.AsSlice()
+	let key = "small-key"
+	b.SetBytes(64)
+	b.Iter(() => {
+		match store.Put(key, valueSlice) {
+			.Ok(_) => b.Keep(true)
+			.Err(e) => panic ("BenchPutSmall64B failed: " + e.ToString())
+		}
+	})
+	KvBenchCleanup(store, p)
+}
+
+@Bench
+fun BenchGetSmall64B(b: ^testing.Bench) {
+	let p = KvBenchPath("get64")
+	let store = KvBenchOpen(p)
+	let value = KvBenchBytes(64, 9)
+	let valueSlice = value.AsSlice()
+	let key = "small-key"
+	match store.Put(key, valueSlice) {
+		.Ok(_) => .()
+		.Err(e) => panic ("BenchGetSmall64B setup put failed: " + e.ToString())
+	}
+	b.SetBytes(64)
+	b.Iter(() => {
+		match store.Get(key) {
+			.Ok(opt) => match opt {
+				.Some(bytes) => b.Keep(bytes.Len())
+				.None => panic "BenchGetSmall64B: key disappeared"
+			}
+			.Err(e) => panic ("BenchGetSmall64B failed: " + e.ToString())
+		}
+	})
+	KvBenchCleanup(store, p)
+}
+
+@Bench
+fun BenchGetMissing(b: ^testing.Bench) {
+	let p = KvBenchPath("getmissing")
+	let store = KvBenchOpen(p)
+	match store.PutString("present", "v") {
+		.Ok(_) => .()
+		.Err(e) => panic ("BenchGetMissing setup failed: " + e.ToString())
+	}
+	b.Iter(() => {
+		match store.Get("absent-key") {
+			.Ok(opt) => match opt {
+				.None => b.Keep(true)
+				.Some(_) => panic "BenchGetMissing: unexpected value"
+			}
+			.Err(e) => panic ("BenchGetMissing failed: " + e.ToString())
+		}
+	})
+	KvBenchCleanup(store, p)
+}
+
+@Bench
+fun BenchCrc32c1KB(b: ^testing.Bench) {
+	let data = KvBenchBytes(1024, 31)
+	let dataSlice = data.AsSlice()
+	b.SetBytes(1024)
+	b.Iter(() => {
+		let crc = Crc32c(dataSlice)
+		b.Keep(crc)
+	})
+}

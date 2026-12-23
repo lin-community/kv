@@ -1,0 +1,420 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS)
+
+import std.fs
+import std.path
+import std.testing
+import std.time
+
+fun KvTestPath(t: ^testing.Test, name: String) -> String {
+	let root = t.TempDir()
+	path.Path.New(root).Join(name + "-" + time.NowNanos().ToString()).ToString()
+}
+
+fun KvTestExpectOk[T](t: ^testing.Test, r: T ! KvError, label: String) -> T {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": " + e.ToString())
+			panic "unreachable"
+		}
+	}
+}
+
+fun KvTestExpectErr[T](t: ^testing.Test, r: T ! KvError, label: String) -> KvError {
+	match r {
+		.Ok(_) => {
+			t.Fail(label + ": expected error but got Ok")
+			panic "unreachable"
+		}
+		.Err(e) => e
+	}
+}
+
+fun KvTestPutString(t: ^testing.Test, store: Kv, key: String, value: String) {
+	match store.PutString(key, value) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("PutString(" + key + ") failed: " + e.ToString())
+	}
+}
+
+fun KvTestPutBytes(t: ^testing.Test, store: Kv, key: String, value: List[U8]) {
+	let slice = value.AsSlice()
+	match store.Put(key, slice) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("Put(" + key + ") failed: " + e.ToString())
+	}
+}
+
+fun KvTestBytesEqualListSlice(a: List[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+fun KvTestBytesEqualString(a: List[U8], expected: String) -> Bool {
+	let b = expected.Bytes()
+	if a.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+fun KvTestGetString(t: ^testing.Test, store: Kv, key: String) -> String {
+	match store.Get(key) {
+		.Ok(opt) => match opt {
+			.Some(bytes) => {
+				let bs = bytes.AsSlice()
+				String.FromBytes(bs)
+			}
+			.None => ""
+		}
+		.Err(e) => {
+			t.Fail("Get(" + key + ") failed: " + e.ToString())
+			""
+		}
+	}
+}
+
+fun KvTestFileSize(t: ^testing.Test, p: String, label: String) -> I64 {
+	match fs.Stat(p) {
+		.Ok(m) => m.size
+		.Err(e) => {
+			t.Fail(label + ": " + e.ToString())
+			0
+		}
+	}
+}
+
+fun KvTestGetHas(t: ^testing.Test, store: Kv, key: String) -> Bool {
+	match store.Get(key) {
+		.Ok(opt) => match opt {
+			.Some(_) => true
+			.None => false
+		}
+		.Err(e) => {
+			t.Fail("Get(" + key + ") failed: " + e.ToString())
+			false
+		}
+	}
+}
+
+fun KvTestRepeatByte(s: String, n: I64) -> String {
+	let sb = StringBuilder.WithCapacity(s.Len() * n)
+	var i: I64 = 0
+	for i < n {
+		sb.Append(s)
+		i += 1
+	}
+	sb.Build()
+}
+
+@Test
+fun TestCrc32cStandardVectors(t: ^testing.Test) {
+	let empty: List[U8] = []
+	let emptySlice = empty.AsSlice()
+	t.Equal(Crc32c(emptySlice), 0x00000000u32, "CRC32C(empty)")
+	let check = StringToBytesKv("123456789")
+	let checkSlice = check.AsSlice()
+	t.Equal(Crc32c(checkSlice), 0xE3069283u32, "CRC32C(123456789) RFC 3720 vector")
+	let split0 = checkSlice[0..3]
+	let split1 = checkSlice[3..6]
+	let split2 = checkSlice[6..9]
+	let p1 = Crc32cUpdate(0u32, split0)
+	let p2 = Crc32cUpdate(p1, split1)
+	let p3 = Crc32cUpdate(p2, split2)
+	t.Equal(p3, 0xE3069283u32, "incremental CRC32C matches one-shot")
+	let zeros: List[U8] = []
+	var i: I64 = 0
+	for i < 32 {
+		zeros.Push(0u8)
+		i += 1
+	}
+	let zerosSlice = zeros.AsSlice()
+	t.Equal(Crc32c(zerosSlice), 0x8A9136AAu32, "CRC32C(32x00)")
+	let ones: List[U8] = []
+	i = 0
+	for i < 32 {
+		ones.Push(0xFFu8)
+		i += 1
+	}
+	let onesSlice = ones.AsSlice()
+	t.Equal(Crc32c(onesSlice), 0x62A8AB43u32, "CRC32C(32xFF)")
+	let asc: List[U8] = []
+	i = 0
+	for i < 32 {
+		asc.Push(i as U8)
+		i += 1
+	}
+	let ascSlice = asc.AsSlice()
+	t.Equal(Crc32c(ascSlice), 0x46DD794Eu32, "CRC32C(ascending 0..31)")
+	let desc: List[U8] = []
+	i = 0
+	for i < 32 {
+		desc.Push((31 - i) as U8)
+		i += 1
+	}
+	let descSlice = desc.AsSlice()
+	t.Equal(Crc32c(descSlice), 0x113FDB5Cu32, "CRC32C(descending 31..0)")
+	let wrapper: List[U8] = [0u8, 0u8, 0u8, 0u8]
+	WriteU32LE(wrapper, 0, 0xDEADBEEFu32)
+	t.Equal(ReadU32LE(wrapper.AsSlice(), 0), 0xDEADBEEFu32, "U32LE round-trip")
+}
+
+fun StringToBytesKv(s: String) -> List[U8] {
+	let out: List[U8] = []
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		out.Push(bs[i])
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestRecordFormatAndCodec(t: ^testing.Test) {
+	let key = StringToBytesKv("hello")
+	let val = StringToBytesKv("world")
+	let keySlice = key.AsSlice()
+	let valSlice = val.AsSlice()
+	let rec = EncodeRecord(0u8, keySlice, valSlice)
+	let recSlice = rec.AsSlice()
+	t.Equal(rec.Len(), 25, "record length = 15 header + 5 key + 5 val")
+	t.Equal(rec[0], 0x4Bu8, "magic byte 0")
+	t.Equal(rec[1], 0x56u8, "magic byte 1")
+	t.Equal(rec[6], 0u8, "flags live")
+	t.Equal(ReadU32LE(recSlice, 7) as I64, 5, "keyLen")
+	t.Equal(ReadU32LE(recSlice, 11) as I64, 5, "valLen")
+	t.Equal(String.FromBytes(recSlice[15..20]), "hello", "key bytes")
+	t.Equal(String.FromBytes(recSlice[20..25]), "world", "value bytes")
+	let meta = recSlice[6..rec.Len()]
+	t.Equal(ReadU32LE(recSlice, 2), Crc32c(meta), "header CRC matches Crc32c over flags..value")
+	let hdr = KvTestExpectOk(t, DecodeHeader(recSlice[0..15]), "DecodeHeader")
+	t.Equal(hdr.flags, 0u8, "decoded flags")
+	t.Equal(hdr.keyLen, 5, "decoded keyLen")
+	t.Equal(hdr.valLen, 5, "decoded valLen")
+	t.Assert(VerifyRecordCrc(recSlice[0..15], recSlice[15..25], hdr.crc), "VerifyRecordCrc valid")
+	let bodyMut = recSlice[15..25]
+	t.Assert(!VerifyRecordCrc(recSlice[0..15], bodyMut, hdr.crc ^ 1u32), "CRC mismatch detected")
+	let tomb = EncodeTombstone(keySlice)
+	let tombSlice = tomb.AsSlice()
+	let thdr = KvTestExpectOk(t, DecodeHeader(tombSlice[0..15]), "DecodeHeader tombstone")
+	t.Assert(IsTombstone(thdr.flags), "tombstone flag set")
+	t.Equal(thdr.valLen, 0, "tombstone valLen 0")
+	let trailer = EncodeTrailer()
+	let trailerSlice = trailer.AsSlice()
+	let trhdr = KvTestExpectOk(t, DecodeHeader(trailerSlice[0..15]), "DecodeHeader trailer")
+	t.Assert(IsTrailerHeader(trhdr), "trailer header detected")
+}
+
+@Test
+fun TestBasicPutGetDeleteReopen(t: ^testing.Test) {
+	let p = KvTestPath(t, "basic.kv")
+	let store = KvTestExpectOk(t, Open(p), "Open")
+	KvTestPutString(t, store, "k1", "v1")
+	KvTestPutBytes(t, store, "k2", StringToBytesKv("binary"))
+	t.Equal(KvTestGetString(t, store, "k1"), "v1", "get k1")
+	t.Equal(KvTestGetString(t, store, "k2"), "binary", "get k2")
+	t.Assert(!KvTestGetHas(t, store, "missing"), "missing key absent")
+	KvTestPutString(t, store, "k1", "v1-updated")
+	t.Equal(KvTestGetString(t, store, "k1"), "v1-updated", "overwrite latest")
+	match store.Delete("k2") {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("Delete k2 failed: " + e.ToString())
+	}
+	t.Assert(!KvTestGetHas(t, store, "k2"), "deleted k2 absent")
+	// Delete of absent key is idempotent.
+	match store.Delete("k2") {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("second Delete k2 failed: " + e.ToString())
+	}
+	t.Equal(KvTestExpectOk(t, store.Count(), "Count"), 1, "count after delete")
+	t.Equal(KvTestExpectOk(t, store.Keys(), "Keys").Len(), 1, "keys length")
+	t.Assert(KvTestExpectOk(t, store.Has("k1"), "Has k1"), "Has k1 true")
+	match store.Sync() {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("Sync failed: " + e.ToString())
+	}
+	store.Close()
+	store.Close()
+	let reopened = KvTestExpectOk(t, Open(p), "Reopen")
+	t.Equal(KvTestGetString(t, reopened, "k1"), "v1-updated", "reopen keeps updated value")
+	t.Assert(!KvTestGetHas(t, reopened, "k2"), "reopen keeps tombstone")
+	t.Equal(KvTestExpectOk(t, reopened.Count(), "Count reopen"), 1, "reopen count")
+	KvTestPutString(t, reopened, "k3", "v3")
+	reopened.Close()
+}
+
+@Test
+fun TestBinaryKeysValuesAndEmptyValue(t: ^testing.Test) {
+	let p = KvTestPath(t, "binary.kv")
+	let store = KvTestExpectOk(t, Open(p), "Open")
+	let raw: List[U8] = [0u8, 1u8, 255u8, 0u8, 128u8]
+	let empty: List[U8] = []
+	KvTestPutBytes(t, store, "bin", raw)
+	KvTestPutBytes(t, store, "empty", empty)
+	KvTestPutString(t, store, "键-utf8", "值-中文")
+	match store.Get("bin") {
+		.Ok(opt) => {
+			let v = KvTestExpectSome(t, opt, "bin value")
+			t.Assert(KvTestBytesEqualListSlice(v, raw.AsSlice()), "binary value round-trip")
+		}
+		.Err(e) => t.Fail("Get bin failed: " + e.ToString())
+	}
+	match store.Get("empty") {
+		.Ok(opt) => {
+			let v = KvTestExpectSome(t, opt, "empty value")
+			t.Equal(v.Len(), 0, "empty value length 0")
+		}
+		.Err(e) => t.Fail("Get empty failed: " + e.ToString())
+	}
+	t.Equal(KvTestGetString(t, store, "键-utf8"), "值-中文", "UTF-8 key/value round-trip")
+	store.Close()
+	let reopened = KvTestExpectOk(t, Open(p), "Reopen")
+	t.Equal(KvTestGetString(t, reopened, "键-utf8"), "值-中文", "UTF-8 after reopen")
+	reopened.Close()
+}
+
+fun KvTestExpectSome[T](t: ^testing.Test, opt: ?T, label: String) -> T {
+	match opt {
+		.Some(v) => v
+		.None => {
+			t.Fail(label + ": expected Some, got None")
+			panic "unreachable"
+		}
+	}
+}
+
+@Test
+fun TestCompactPreservesLiveAndShrinks(t: ^testing.Test) {
+	let p = KvTestPath(t, "compact.kv")
+	let store = KvTestExpectOk(t, Open(p), "Open")
+	var i: I64 = 0
+	for i < 200 {
+		KvTestPutString(t, store, "k" + i.ToString(), "value-" + i.ToString() + "-payload-payload-payload")
+		i += 1
+	}
+	// Overwrite 50 keys to make obsolete records.
+	i = 0
+	for i < 50 {
+		KvTestPutString(t, store, "k" + i.ToString(), "new-" + i.ToString() + "-payload-payload-payload")
+		i += 1
+	}
+	// Delete 50 keys.
+	i = 0
+	for i < 50 {
+		match store.Delete("k" + (150 + i).ToString()) {
+			.Ok(_) => .()
+			.Err(e) => t.Fail("Delete failed: " + e.ToString())
+		}
+		i += 1
+	}
+	t.Equal(KvTestExpectOk(t, store.Count(), "Count"), 150, "live count before compact")
+	let before = KvTestFileSize(t, p, "stat before")
+	match store.Compact() {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("Compact failed: " + e.ToString())
+	}
+	let after = KvTestFileSize(t, p, "stat after")
+	t.Assert(after < before, "compact shrinks file: before=" + before.ToString() + " after=" + after.ToString())
+	t.Assert(!fs.Exists(p + ".compact.tmp"), "compact temp cleaned")
+	t.Equal(KvTestExpectOk(t, store.Count(), "Count after compact"), 150, "count after compact")
+	i = 0
+	for i < 150 {
+		let expected = if i < 50 { "new-" + i.ToString() + "-payload-payload-payload" } else { "value-" + i.ToString() + "-payload-payload-payload" }
+		t.Equal(KvTestGetString(t, store, "k" + i.ToString()), expected, "compact value k" + i.ToString())
+		i += 1
+	}
+	t.Assert(!KvTestGetHas(t, store, "k150"), "deleted key removed by compact")
+	store.Close()
+	let reopened = KvTestExpectOk(t, Open(p), "Reopen after compact")
+	t.Equal(KvTestExpectOk(t, reopened.Count(), "Count reopen"), 150, "reopen count after compact")
+	t.Equal(KvTestGetString(t, reopened, "k10"), "new-10-payload-payload-payload", "reopen compacted value")
+	// Second compact on already-clean file also succeeds.
+	match reopened.Compact() {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("second Compact failed: " + e.ToString())
+	}
+	reopened.Close()
+}
+
+@Test
+fun TestOptionsLimitsAndDefaults(t: ^testing.Test) {
+	t.Equal(DEFAULT_MAX_KEY_BYTES, 4096, "default max key 4 KiB")
+	t.Equal(DEFAULT_MAX_VALUE_BYTES, 16_777_216, "default max value 16 MiB")
+	let p = KvTestPath(t, "limits.kv")
+	let opts = KvOptions{ maxKeyBytes: 4; maxValueBytes: 8; readOnly: false }
+	let store = KvTestExpectOk(t, OpenWith(p, opts), "OpenWith")
+	KvTestPutString(t, store, "abcd", "12345678")
+	t.Equal(KvTestGetString(t, store, "abcd"), "12345678", "limit boundary key4/value8 accepted")
+	let emptyKeyErr = KvTestExpectErr(t, store.PutString("", "x"), "empty key")
+	t.Equal(emptyKeyErr.kind, KvErrorKind.InvalidKey, "empty key kind")
+	let keyErr = KvTestExpectErr(t, store.PutString("abcde", "x"), "key too large")
+	t.Equal(keyErr.kind, KvErrorKind.KeyTooLarge, "key limit+1 kind")
+	let valErr = KvTestExpectErr(t, store.PutString("ok", "123456789"), "value too large")
+	t.Equal(valErr.kind, KvErrorKind.ValueTooLarge, "value limit+1 kind")
+	let getKeyErr = KvTestExpectErr(t, store.Get("abcde"), "Get key too large")
+	t.Equal(getKeyErr.kind, KvErrorKind.KeyTooLarge, "Get key limit+1 kind")
+	let delKeyErr = KvTestExpectErr(t, store.Delete(""), "Delete empty key")
+	t.Equal(delKeyErr.kind, KvErrorKind.InvalidKey, "Delete empty key kind")
+	// UTF-8 multi-byte key measured in bytes.
+	KvTestPutString(t, store, "中", "v")
+	t.Equal(KvTestGetString(t, store, "中"), "v", "3-byte UTF-8 key within 4 bytes")
+	let utfErr = KvTestExpectErr(t, store.PutString("中文", "v"), "multi-byte key too large")
+	t.Equal(utfErr.kind, KvErrorKind.KeyTooLarge, "multi-byte key limit kind")
+	store.Close()
+	// Default key boundary 4096 accepted, 4097 rejected.
+	let p2 = KvTestPath(t, "default_key_limit.kv")
+	let defStore = KvTestExpectOk(t, Open(p2), "Open defaults")
+	let key4096 = KvTestRepeatByte("a", 4096)
+	let key4097 = KvTestRepeatByte("a", 4097)
+	KvTestPutString(t, defStore, key4096, "ok")
+	t.Equal(KvTestGetString(t, defStore, key4096), "ok", "default key 4096 accepted")
+	let defKeyErr = KvTestExpectErr(t, defStore.PutString(key4097, "x"), "default key limit+1")
+	t.Equal(defKeyErr.kind, KvErrorKind.KeyTooLarge, "default key 4097 kind")
+	defStore.Close()
+	// Invalid option configs rejected before touching disk.
+	let bad1 = KvOptions{ maxKeyBytes: 0; maxValueBytes: 8; readOnly: false }
+	let e1 = KvTestExpectErr(t, OpenWith(KvTestPath(t, "bad1.kv"), bad1), "maxKeyBytes=0")
+	t.Equal(e1.kind, KvErrorKind.InvalidConfig, "maxKeyBytes=0 kind")
+	let bad2 = KvOptions{ maxKeyBytes: 8; maxValueBytes: -1; readOnly: false }
+	let e2 = KvTestExpectErr(t, OpenWith(KvTestPath(t, "bad2.kv"), bad2), "maxValueBytes=-1")
+	t.Equal(e2.kind, KvErrorKind.InvalidConfig, "maxValueBytes=-1 kind")
+}
+
+@Test
+fun TestErrorToStringAndIdempotentClose(t: ^testing.Test) {
+	let e = KvError.New(.Corrupt, "bad record")
+	t.Equal(e.Kind(), KvErrorKind.Corrupt, "error kind accessor")
+	t.Assert(e.ToString().StartsWith("kv: "), "error ToString starts with kv: ")
+	t.Equal(KvError.New(.InvalidKey, "").ToString(), "kv: invalid key", "empty message ToString")
+	let p = KvTestPath(t, "closed.kv")
+	let store = KvTestExpectOk(t, Open(p), "Open")
+	KvTestPutString(t, store, "k", "v")
+	store.Close()
+	store.Close()
+	t.Assert(store.IsClosed(), "IsClosed true after Close")
+	let ePut = KvTestExpectErr(t, store.PutString("k", "v"), "Put closed")
+	t.Equal(ePut.kind, KvErrorKind.Closed, "Put closed kind")
+	let eGet = KvTestExpectErr(t, store.Get("k"), "Get closed")
+	t.Equal(eGet.kind, KvErrorKind.Closed, "Get closed kind")
+	let eDel = KvTestExpectErr(t, store.Delete("k"), "Delete closed")
+	t.Equal(eDel.kind, KvErrorKind.Closed, "Delete closed kind")
+	let eCount = KvTestExpectErr(t, store.Count(), "Count closed")
+	t.Equal(eCount.kind, KvErrorKind.Closed, "Count closed kind")
+	let eKeys = KvTestExpectErr(t, store.Keys(), "Keys closed")
+	t.Equal(eKeys.kind, KvErrorKind.Closed, "Keys closed kind")
+	let eSync = KvTestExpectErr(t, store.Sync(), "Sync closed")
+	t.Equal(eSync.kind, KvErrorKind.Closed, "Sync closed kind")
+	let eCompact = KvTestExpectErr(t, store.Compact(), "Compact closed")
+	t.Equal(eCompact.kind, KvErrorKind.Closed, "Compact closed kind")
+	let eHas = KvTestExpectErr(t, store.Has("k"), "Has closed")
+	t.Equal(eHas.kind, KvErrorKind.Closed, "Has closed kind")
+}
