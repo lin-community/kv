@@ -68,12 +68,10 @@ struct KvState {
 	readOnly: Bool
 	lock: Channel[Bool]
 	file: fs.File
-	readFile: ?fs.File
-	readFilePos: I64
 	index: Map[String, RecordPos]
 	endOffset: I64
 	filePos: I64
-	needsFlush: Bool
+	lastWasRead: Bool
 	closed: Bool
 }
 
@@ -184,9 +182,7 @@ fun ReadAtOffset(var file: fs.File, offset: I64, size: I64) -> List[U8] ! KvErro
 /// at EOF marks `needsTruncate`; structural/CRC corruption returns `.Corrupt`.
 fun ScanExisting(var file: fs.File, maxKeyBytes: I64, maxValueBytes: I64) -> ScanResult ! KvError {
 	let index = Map[String, RecordPos].New()
-	// WORKAROUND(lin): Lin 0.20.2 `LinFsReadBytes` checks `errno != 0` instead of `ferror(fp)`
-	// after `fread`; on Linux glibc, reading at EOF on a fresh `"w+b"` stream can leave a
-	// spurious non-zero `errno` (e.g. `ENOTTY`). Measure `fileSize` first and never read past EOF.
+	// Measure `fileSize` upfront to bound header/body reads cleanly against EOF.
 	let fileSize = match file.Seek(.End(0)) {
 		.Ok(sz) => sz
 		.Err(e) => return .Err(WrapIo("seek failed", e))
@@ -398,12 +394,10 @@ pub fun OpenWith(path: String, opts: KvOptions) -> Kv ! KvError {
 		readOnly: opts.readOnly
 		lock: sem
 		file: file
-		readFile: .None
-		readFilePos: -1
 		index: scan.index
 		endOffset: endOffset
 		filePos: endOffset
-		needsFlush: false
+		lastWasRead: false
 		closed: false
 	}
 	.Ok(Kv{ state: state })
@@ -446,13 +440,15 @@ fun PutLocked(st: ^KvState, key: String, value: Slice[U8]) -> Unit ! KvError {
 	let recSlice = rec.AsSlice()
 	let offset = (*st).endOffset
 	var f = (*st).file
-	if (*st).filePos != offset {
+	if (*st).filePos != offset || (*st).lastWasRead {
 		match SeekFile(var f, offset) {
 			.Ok(_) => {
 				(*st).filePos = offset
+				(*st).lastWasRead = false
 			}
 			.Err(e) => {
 				(*st).filePos = -1
+				(*st).lastWasRead = false
 				return .Err(e)
 			}
 		}
@@ -461,53 +457,17 @@ fun PutLocked(st: ^KvState, key: String, value: Slice[U8]) -> Unit ! KvError {
 		.Ok(_) => .()
 		.Err(e) => {
 			(*st).filePos = -1
+			(*st).lastWasRead = false
 			return .Err(e)
 		}
 	}
 	(*st).filePos = offset + rec.Len()
 	(*st).endOffset = offset + rec.Len()
-	(*st).needsFlush = true
+	(*st).lastWasRead = false
 	let valueOffset = offset + HEADER_SIZE + keyBytes.Len()
 	let idx = (*st).index
 	idx.Set(key, RecordPos{ offset: valueOffset; size: value.Len() })
 	.Ok(.())
-}
-
-fun CloseReadFileLocked(st: ^KvState) {
-	if let .Some(rf) = (*st).readFile {
-		CloseFileQuiet(rf)
-		(*st).readFile = .None
-		(*st).readFilePos = -1
-	}
-}
-
-fun EnsureReadFileLocked(st: ^KvState) -> fs.File ! KvError {
-	// WORKAROUND(lin): on Linux 0.20.2, reading from a `"w+b"`/`"r+b"` handle after writing
-	// fails inside `LinFsReadBytes` (`fs: read failed`). Always flush the writer and read
-	// through a dedicated `"rb"` handle.
-	if (*st).needsFlush && !(*st).readOnly {
-		var wf = (*st).file
-		match wf.Sync() {
-			.Ok(_) => {
-				(*st).needsFlush = false
-			}
-			.Err(e) => {
-				(*st).filePos = -1
-				return .Err(WrapIo("flush before read failed", e))
-			}
-		}
-	}
-	if (*st).readOnly { return .Ok((*st).file) }
-	if let .Some(rf) = (*st).readFile {
-		return .Ok(rf)
-	}
-	let rf = match fs.File.Open((*st).path) {
-		.Ok(f) => f
-		.Err(e) => return .Err(WrapIo("open read handle failed", e))
-	}
-	(*st).readFile = .Some(rf)
-	(*st).readFilePos = 0
-	.Ok(rf)
 }
 
 fun GetLocked(st: ^KvState, key: String) -> ?List[U8] ! KvError {
@@ -523,45 +483,28 @@ fun GetLocked(st: ^KvState, key: String) -> ?List[U8] ! KvError {
 		let empty: List[U8] = []
 		return .Ok(.Some(empty))
 	}
-	var rf = try EnsureReadFileLocked(st)
-	if (*st).readOnly {
-		if (*st).filePos != pos.offset {
-			match SeekFile(var rf, pos.offset) {
-				.Ok(_) => {
-					(*st).filePos = pos.offset
-				}
-				.Err(e) => {
-					(*st).filePos = -1
-					return .Err(e)
-				}
-			}
-		}
-	} else if (*st).readFilePos != pos.offset {
-		match SeekFile(var rf, pos.offset) {
+	var f = (*st).file
+	if (*st).filePos != pos.offset || !(*st).lastWasRead {
+		match SeekFile(var f, pos.offset) {
 			.Ok(_) => {
-				(*st).readFilePos = pos.offset
+				(*st).filePos = pos.offset
 			}
 			.Err(e) => {
-				(*st).readFilePos = -1
+				(*st).filePos = -1
+				(*st).lastWasRead = false
 				return .Err(e)
 			}
 		}
 	}
 	let value = List[U8].WithCapacity(pos.size)
-	let got = try ReadUpTo(var rf, value, pos.size)
+	let got = try ReadUpTo(var f, value, pos.size)
 	if got != pos.size {
-		if (*st).readOnly {
-			(*st).filePos = -1
-		} else {
-			(*st).readFilePos = -1
-		}
+		(*st).filePos = -1
+		(*st).lastWasRead = false
 		return .Err(KvError.New(.Corrupt, "unexpected EOF reading value at offset " + pos.offset.ToString()))
 	}
-	if (*st).readOnly {
-		(*st).filePos = pos.offset + pos.size
-	} else {
-		(*st).readFilePos = pos.offset + pos.size
-	}
+	(*st).filePos = pos.offset + pos.size
+	(*st).lastWasRead = true
 	.Ok(.Some(value))
 }
 
@@ -576,13 +519,15 @@ fun DeleteLocked(st: ^KvState, key: String) -> Unit ! KvError {
 	let recSlice = rec.AsSlice()
 	let offset = (*st).endOffset
 	var f = (*st).file
-	if (*st).filePos != offset {
+	if (*st).filePos != offset || (*st).lastWasRead {
 		match SeekFile(var f, offset) {
 			.Ok(_) => {
 				(*st).filePos = offset
+				(*st).lastWasRead = false
 			}
 			.Err(e) => {
 				(*st).filePos = -1
+				(*st).lastWasRead = false
 				return .Err(e)
 			}
 		}
@@ -591,12 +536,13 @@ fun DeleteLocked(st: ^KvState, key: String) -> Unit ! KvError {
 		.Ok(_) => .()
 		.Err(e) => {
 			(*st).filePos = -1
+			(*st).lastWasRead = false
 			return .Err(e)
 		}
 	}
 	(*st).filePos = offset + rec.Len()
 	(*st).endOffset = offset + rec.Len()
-	(*st).needsFlush = true
+	(*st).lastWasRead = false
 	let idx = (*st).index
 	_ = idx.Delete(key)
 	.Ok(.())
@@ -607,10 +553,7 @@ fun SyncLocked(st: ^KvState) -> Unit ! KvError {
 	if (*st).readOnly { return .Ok(.()) }
 	var f = (*st).file
 	match f.Sync() {
-		.Ok(_) => {
-			(*st).needsFlush = false
-			.Ok(.())
-		}
+		.Ok(_) => .Ok(.())
 		.Err(e) => .Err(WrapIo("sync failed", e))
 	}
 }
@@ -626,15 +569,9 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 		.Ok(f) => f
 		.Err(e) => return .Err(WrapIo("create compact temp failed", e))
 	}
-	var src = match EnsureReadFileLocked(st) {
-		.Ok(f) => f
-		.Err(e) => {
-			CloseFileQuiet(dst)
-			_ = fs.Remove(tmp)
-			return .Err(e)
-		}
-	}
-	(*st).readFilePos = -1
+	var src = (*st).file
+	(*st).filePos = -1
+	(*st).lastWasRead = false
 	let idx = (*st).index
 	let keys = idx.Keys()
 	let newIndex = Map[String, RecordPos].New()
@@ -688,8 +625,7 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 		}
 	}
 	CloseFileQuiet(dst)
-	// Close both handles before rename for Windows compatibility.
-	CloseReadFileLocked(st)
+	// Close handle before rename for Windows compatibility.
 	var old = (*st).file
 	old.Close()
 	match fs.Rename(tmp, path) {
@@ -703,6 +639,7 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 					var ff = (*st).file
 					_ = ff.Seek(.Start((*st).endOffset))
 					(*st).filePos = (*st).endOffset
+					(*st).lastWasRead = false
 				}
 				.Err(_) => {
 					(*st).closed = true
@@ -730,7 +667,7 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 	(*st).index = newIndex
 	(*st).endOffset = newOffset
 	(*st).filePos = newOffset
-	(*st).needsFlush = false
+	(*st).lastWasRead = false
 	.Ok(.())
 }
 
@@ -836,7 +773,6 @@ def Kv {
 		let st = self.state
 		LockState(st)
 		if !(*st).closed {
-			CloseReadFileLocked(st)
 			var f = (*st).file
 			f.Close()
 			(*st).closed = true

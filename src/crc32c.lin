@@ -1,8 +1,12 @@
 //! Pure-Lin CRC32C (Castagnoli, reflected polynomial `0x82F63B78`) checksum.
 //!
-//! Uses four static `.rodata` `Slice[U32]` slicing-by-4 tables (no heap allocation,
-//! no mutable global cache, no FFI, no raw pointers) plus a byte-at-a-time tail.
+//! Uses hardware-accelerated `core.cpu.Crc32cSlice` when SSE4.2 (x86_64) or CRC32
+//! (ARM64) is detected via `core.cpu.Has`, with a static `.rodata` `Slice[U32]`
+//! slicing-by-4 scalar fallback (no heap allocation, no mutable global cache,
+//! no FFI, no `unsafe`).
 //! Check vector: `Crc32c(b"123456789") == 0xE3069283` (RFC 3720 / iSCSI).
+
+import core.cpu
 
 /// Reflected Castagnoli polynomial (`0x82F63B78`).
 pub const CRC32C_POLY: U32 = 0x82F63B78u32
@@ -21,6 +25,9 @@ const CRC32C_T3: Slice[U32] = [0x00000000u32, 0xDD45AAB8u32, 0xBF672381u32, 0x62
 /// checksum to stream across multiple buffers.
 @NoGC
 pub fun Crc32cUpdate(initial: U32, data: Slice[U8]) -> U32 {
+	if BuildTarget.ARCH == .X86_64 && cpu.Has(.Sse42) || BuildTarget.ARCH == .AArch64 && cpu.Has(.Crc32) {
+		return cpu.Crc32cSlice(initial, data)
+	}
 	let t0 = CRC32C_T0
 	let t1 = CRC32C_T1
 	let t2 = CRC32C_T2

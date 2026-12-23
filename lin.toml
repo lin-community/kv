@@ -1,7 +1,7 @@
 [package]
 name = "kv"
-version = "0.1.0"
-lin = ">=0.20.0"
+version = "0.2.0"
+lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin zero-dependency embedded single-file persistent key-value store (Bitcask append-only log + WAL + in-memory hash index + online compaction + CRC32C)."
 description_zh = "纯 Lin 零依赖嵌入式单文件持久化键值存储（Bitcask 追加日志 + WAL + 内存哈希索引 + 在线压缩 + CRC32C 校验）。"

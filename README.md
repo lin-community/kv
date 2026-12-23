@@ -2,7 +2,7 @@
 
 Pure-Lin, zero-dependency embedded single-file persistent key-value store for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
-Bitcask-style append-only data log + write-ahead log recovery + in-memory hash index + online compaction + pure-Lin CRC32C checksums. Zero FFI, zero external dependencies, zero `unsafe`, and pure Lin package boundary. Requires a filesystem-capable target (`@file:When(BuildTarget.HAS_FS)`); tested with Lin `0.20.2`.
+Bitcask-style append-only data log + write-ahead log recovery + in-memory hash index + online compaction + CRC32C checksums. Zero FFI, zero external dependencies, zero `unsafe`, and pure Lin package boundary. Requires a filesystem-capable target (`@file:When(BuildTarget.HAS_FS)`); tested with Lin `0.21.0`.
 
 ## Features
 
@@ -11,7 +11,7 @@ Bitcask-style append-only data log + write-ahead log recovery + in-memory hash i
   - Magic `0x4B 0x56` (`"KV"`).
   - Castagnoli CRC32C over `[flags..val]` (flags + lengths + key + value).
   - `flags` bit 0 = tombstone; reserved bits are rejected as corruption.
-- **Pure-Lin CRC32C**: static `.rodata` `Slice[U32]` slicing-by-4 tables plus byte tail; verified against RFC 3720 / iSCSI vectors (`CRC32C("123456789") == 0xE3069283`, 32×0x00, 32×0xFF, ascending/descending 0..31, incremental split). No third-party dependency, no FFI, no hand-written `unsafe`.
+- **Hardware-accelerated CRC32C with scalar fallback**: uses `core.cpu.Crc32cSlice` gated by `core.cpu.Has(.Sse42)` (x86_64) / `core.cpu.Has(.Crc32)` (ARM64), falling back to static `.rodata` `Slice[U32]` slicing-by-4 tables plus byte tail; verified against RFC 3720 / iSCSI vectors (`CRC32C("123456789") == 0xE3069283`, 32×0x00, 32×0xFF, ascending/descending 0..31, incremental split). No third-party dependency, no FFI, no hand-written `unsafe`.
 - **In-memory hash index**: `Map[String, RecordPos { offset, size }]`, where `offset` is the value byte position and `size` is the value byte length. `Get` does one `Seek` plus one sequential `Read` (chunked only above the runtime's 64 KiB single-read cap) and returns the value bytes.
 - **CRUD semantics**: `Put` / `PutString` overwrite by appending a newer record (duplicate keys resolve to the latest record); `Delete` appends a tombstone (idempotent for absent keys); `Get` returns `?List[U8]`; `Has`, `Count`, `Keys` are lock-protected snapshots.
 - **Online compaction**: `Compact()` streams live records to `<path>.compact.tmp`, appends a 15-byte empty-key tombstone trailer sentinel, calls `Sync`, closes the temp file, closes the old handle, atomically `Rename`s temp over the original, reopens, and swaps the in-memory index. Removes overwritten records and tombstones.
@@ -144,18 +144,18 @@ On `Open`/`OpenWith`, the store scans the log from offset 0 and rebuilds the ind
 
 ## Performance Baselines
 
-Environment: Lin `0.20.2`, `aarch64-macos`, `lin bench . --samples 5 --time 200ms`. Numbers below are real measured medians and allocation counts from the package benchmark suite (machine load may shift medians; all benches consume results through `b.Keep`).
+Environment: Lin `0.21.0`, `aarch64-macos`, `lin bench . --samples 5 --time 200ms`. Numbers below are real measured medians and allocation counts from the package benchmark suite (machine load may shift medians; all benches consume results through `b.Keep`).
 
 | Benchmark | Median | Throughput | B/op | allocs/op | Reference target |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `BenchPut1KB` (append-only Put, no fsync) | 20.5 µs | 47.6 MB/s | 1.3 KB | 2 | `< 15 µs` (soft reference; see note) |
-| `BenchGet1KB` | 3.2 µs | 303.7 MB/s | 1.0 KB | 2 | `< 10 µs` |
-| `BenchPutSmall64B` | 4.6 µs | 13.3 MB/s | 144 B | 2 | representative hot path |
-| `BenchGetSmall64B` | 2.9 µs | 20.7 MB/s | 112 B | 2 | representative hot path |
-| `BenchGetMissing` | 403.3 ns | - | 0 B | 0 | representative negative lookup |
-| `BenchCrc32c1KB` | 14.6 µs | 66.9 MB/s | 0 B | 0 | pure safe CRC32C kernel |
+| `BenchPut1KB` (append-only Put, no fsync) | 8.7 µs | 112.1 MB/s | 1.3 KB | 2 | `< 15 µs` |
+| `BenchGet1KB` | 3.6 µs | 268.0 MB/s | 1.0 KB | 2 | `< 10 µs` |
+| `BenchPutSmall64B` | 3.5 µs | 17.5 MB/s | 144 B | 2 | representative hot path |
+| `BenchGetSmall64B` | 4.2 µs | 14.7 MB/s | 112 B | 2 | representative hot path |
+| `BenchGetMissing` | 357.4 ns | - | 0 B | 0 | representative negative lookup |
+| `BenchCrc32c1KB` | 2.1 µs | 475.9 MB/s | 0 B | 0 | hardware-accelerated CRC32C kernel |
 
-Note: the aarch64-macos host was shared with other builds; under heavy concurrent load observed medians inflate (for example `BenchPut1KB` ~35–50 µs and `BenchGet1KB` ~4.7–5.2 µs, still below the 10 µs get reference). The table records a calmer real `--samples 5 --time 200ms` run. Note on `BenchPut1KB`: the reference target is a soft baseline per the engineering charter. The safe CRC32C slicing-by-4 kernel alone measures ~14.6 µs for 1 KiB under Lin `0.20.2` codegen (bounds-checked `Slice[U32]` lookups); `Put` adds one 1 KiB record build, seek and write. The implementation stays fully safe (zero `unsafe`) and does not weaken checks or add fixed-input shortcuts to chase the reference number. `BenchGet1KB` is below its `< 10 µs` reference.
+Note: with Lin `0.21.0` and `core.cpu.Crc32cSlice` gated by `core.cpu.Has`, both `BenchPut1KB` (`8.7 µs`) and `BenchGet1KB` (`3.6 µs`) are below their reference targets while keeping zero `unsafe`. On targets without SSE4.2 / ARM64 CRC32, `kv` falls back to its pure slicing-by-4 scalar tables.
 
 ## Known Limitations
 
@@ -165,7 +165,7 @@ Note: the aarch64-macos host was shared with other builds; under heavy concurren
 - **Value memory copy**: `Put`/`Compact` build one contiguous record buffer of `15 + keyLen + valLen` bytes (bounded by `maxValueBytes`), and `Get` returns a fresh `List[U8]`.
 - **Recovery rewrite cost**: truncating a torn tail rewrites the valid prefix via a temp file + rename, requiring free disk space about the size of the valid log. There is no directory `fsync`; rename durability depends on the OS/filesystem.
 - **Temp names**: compaction/truncation use fixed sibling names `<path>.compact.tmp` / `<path>.trunc.tmp`; safe for one instance, not for multiple writers on the same path.
-- **`Sync` on Linux in Lin 0.20.2**: `std.fs.File.Sync` on Linux only calls `fflush` and does not call `fsync` (tracked in workspace `LIN_ISSUES.md #ISSUE-065`); on macOS/Windows the runtime performs host sync. `kv` still calls `Sync` and documents the platform behavior instead of adding FFI.
+- **`Sync` on Linux in Lin 0.21.0**: `std.fs.File.Sync` now performs `fflush` + `fileno` + `fsync` on Linux (fixed in Lin `0.21.0`, previously tracked in workspace `LIN_ISSUES.md #ISSUE-065`), matching macOS/Windows durability semantics. In `kv@0.2.0`, the dual-handle read workaround for Lin `0.20.2` (`#ISSUE-073`) was also removed; a single read-write handle is used with explicit `Seek` on read/write transitions. Directory `fsync` after `Rename` is still not performed.
 - **Read-only truncated open**: read-only mode recovers the valid prefix in memory but does not rewrite the file; reopening writable can later perform the truncation rewrite.
 - **Limits/format**: lengths are 32-bit in the record header; there is no format version field or migration beyond magic/flags, and `Keys()` order is unspecified. No live iterators during mutation (use `Keys()` snapshot + `Get`).
 

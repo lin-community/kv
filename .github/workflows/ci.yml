@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  LIN_VERSION: "0.20.2"
+  LIN_VERSION: "0.21.0"
 
 jobs:
   check:
@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Lin 0.20.2 (Unix)
+      - name: Install Lin 0.21.0 (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
@@ -31,12 +31,12 @@ jobs:
           echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
           echo "LIN_HOME=$HOME/.lin" >> "$GITHUB_ENV"
 
-      - name: Install Lin 0.20.2 (Windows)
+      - name: Install Lin 0.21.0 (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $env:LIN_NO_MODIFY_PATH = "1"
-          $env:LIN_VERSION = "0.20.2"
+          $env:LIN_VERSION = "0.21.0"
           irm https://linlang-dev.github.io/lin/install.ps1 | iex
           "$HOME\.lin\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "LIN_HOME=$HOME\.lin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append

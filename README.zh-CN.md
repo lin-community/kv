@@ -2,7 +2,7 @@
 
 纯 Lin、零依赖的嵌入式单文件持久化键值存储（[Lin](https://github.com/linlang-dev/lin) 语言）。
 
-采用 Bitcask 风格的追加式数据日志 + 预写日志崩溃恢复 + 内存哈希索引 + 在线压缩 + 纯 Lin CRC32C 校验。零 FFI、零第三方依赖、零 `unsafe`，保持纯 Lin 包边界。需要支持文件系统的目标（`@file:When(BuildTarget.HAS_FS)`）；已在 Lin `0.20.2` 上验证。
+采用 Bitcask 风格的追加式数据日志 + 预写日志崩溃恢复 + 内存哈希索引 + 在线压缩 + CRC32C 校验。零 FFI、零第三方依赖、零 `unsafe`，保持纯 Lin 包边界。需要支持文件系统的目标（`@file:When(BuildTarget.HAS_FS)`）；已在 Lin `0.21.0` 上验证。
 
 ## 特性
 
@@ -11,7 +11,7 @@
   - Magic 为 `0x4B 0x56`（`"KV"`）。
   - CRC32C（Castagnoli）覆盖 `[flags..val]`（flags + 长度字段 + key + value）。
   - `flags` 第 0 位表示 tombstone（删除标记）；保留位非零按损坏拒绝。
-- **纯 Lin CRC32C**：静态 `.rodata` `Slice[U32]` slicing-by-4 查表 + 尾部逐字节；内置 RFC 3720 / iSCSI 标准向量（`CRC32C("123456789") == 0xE3069283`、32 个 0x00、32 个 0xFF、升序/降序 0..31、增量分片等价）。无第三方依赖、无 FFI、无手写 `unsafe`。
+- **硬件加速 CRC32C（含标量回退）**：在 `core.cpu.Has(.Sse42)`（x86_64）或 `core.cpu.Has(.Crc32)`（ARM64）可用时调用 `core.cpu.Crc32cSlice`，否则回退到静态 `.rodata` `Slice[U32]` slicing-by-4 查表 + 尾部逐字节；内置 RFC 3720 / iSCSI 标准向量（`CRC32C("123456789") == 0xE3069283`、32 个 0x00、32 个 0xFF、升序/降序 0..31、增量分片等价）。无第三方依赖、无 FFI、无手写 `unsafe`。
 - **内存哈希索引**：`Map[String, RecordPos { offset, size }]`，其中 `offset` 为 value 字节起始位置，`size` 为 value 字节长度。`Get` 仅执行一次 `Seek` + 一次顺序 `Read`（超过运行时 64 KiB 单次读取上限时才分块）并返回值字节。
 - **CRUD 语义**：`Put` / `PutString` 通过追加新记录实现覆盖（重复 key 以最新记录为准）；`Delete` 追加 tombstone（删除不存在的 key 幂等）；`Get` 返回 `?List[U8]`；`Has`、`Count`、`Keys` 为加锁快照。
 - **在线压缩**：`Compact()` 将存活记录流式写入 `<path>.compact.tmp`，追加 15 字节空 key tombstone 尾哨兵，调用 `Sync`，关闭临时文件与旧句柄，原子 `Rename` 替换原文件后重新打开并切换索引。清除被覆盖记录与 tombstone。
@@ -144,18 +144,18 @@ pub fun Main() -> I64 {
 
 ## 性能基线
 
-环境：Lin `0.20.2`，`aarch64-macos`，`lin bench . --samples 5 --time 200ms`。下表为包内基准套件实测中位数与分配次数（共享主机负载会影响中位数；所有基准均通过 `b.Keep` 消费返回值）。
+环境：Lin `0.21.0`，`aarch64-macos`，`lin bench . --samples 5 --time 200ms`。下表为包内基准套件实测中位数与分配次数（共享主机负载会影响中位数；所有基准均通过 `b.Keep` 消费返回值）。
 
 | 基准 | 中位数 | 吞吐 | B/op | allocs/op | 参考目标 |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `BenchPut1KB`（追加 Put，无 fsync） | 20.5 µs | 47.6 MB/s | 1.3 KB | 2 | `< 15 µs`（软参考，见说明） |
-| `BenchGet1KB` | 3.2 µs | 303.7 MB/s | 1.0 KB | 2 | `< 10 µs` |
-| `BenchPutSmall64B` | 4.6 µs | 13.3 MB/s | 144 B | 2 | 小载荷热路径 |
-| `BenchGetSmall64B` | 2.9 µs | 20.7 MB/s | 112 B | 2 | 小载荷热路径 |
-| `BenchGetMissing` | 403.3 ns | - | 0 B | 0 | 负查询热路径 |
-| `BenchCrc32c1KB` | 14.6 µs | 66.9 MB/s | 0 B | 0 | 纯安全 CRC32C 核 |
+| `BenchPut1KB`（追加 Put，无 fsync） | 8.7 µs | 112.1 MB/s | 1.3 KB | 2 | `< 15 µs` |
+| `BenchGet1KB` | 3.6 µs | 268.0 MB/s | 1.0 KB | 2 | `< 10 µs` |
+| `BenchPutSmall64B` | 3.5 µs | 17.5 MB/s | 144 B | 2 | 小载荷热路径 |
+| `BenchGetSmall64B` | 4.2 µs | 14.7 MB/s | 112 B | 2 | 小载荷热路径 |
+| `BenchGetMissing` | 357.4 ns | - | 0 B | 0 | 负查询热路径 |
+| `BenchCrc32c1KB` | 2.1 µs | 475.9 MB/s | 0 B | 0 | 硬件加速 CRC32C 核 |
 
-说明：测试所用 aarch64-macos 主机为共享环境，并发构建负载高时实测中位数会上浮（例如 `BenchPut1KB` 约 35–50 µs、`BenchGet1KB` 约 4.7–5.2 µs，仍在 10 µs 读参考目标内）；表格记录的是较空闲时段的一次真实 `--samples 5 --time 200ms` 实测。`BenchPut1KB` 说明：按工程宪章该目标为参考软基线。在 Lin `0.20.2` 代码生成下，纯安全 CRC32C slicing-by-4 核本身处理 1 KiB 实测约 14.6 µs（带边界检查的 `Slice[U32]` 查表）；`Put` 另含一次 1 KiB 记录构建、seek 与写入。实现保持完全安全（零 `unsafe`），未通过削弱校验或固定输入捷径硬凑参考数字。`BenchGet1KB` 低于 `< 10 µs` 参考目标。
+说明：在 Lin `0.21.0` 下启用由 `core.cpu.Has` 保护的 `core.cpu.Crc32cSlice` 后，`BenchPut1KB`（`8.7 µs`）与 `BenchGet1KB`（`3.6 µs`）均低于参考目标，且保持零 `unsafe`。在不支持 SSE4.2 / ARM64 CRC32 的目标上会自动回退到纯安全 slicing-by-4 标量表。
 
 ## 已知限制
 
@@ -165,7 +165,7 @@ pub fun Main() -> I64 {
 - **值内存拷贝**：`Put`/`Compact` 会构建 `15 + keyLen + valLen` 字节的连续记录缓冲（受 `maxValueBytes` 限制），`Get` 返回新的 `List[U8]`。
 - **恢复重写成本**：撕裂尾部截断通过临时文件 + rename 重写有效前缀，需要约等于有效日志大小的空闲磁盘空间；未做目录 `fsync`，rename 持久性取决于操作系统/文件系统。
 - **临时文件名固定**：压缩/截断使用固定同级文件名 `<path>.compact.tmp` / `<path>.trunc.tmp`；单实例安全，不适用于同路径多写者。
-- **Lin 0.20.2 Linux 上的 `Sync`**：`std.fs.File.Sync` 在 Linux 仅调用 `fflush`，未调用 `fsync`（已记录于工作区 `LIN_ISSUES.md #ISSUE-065`）；macOS/Windows 运行时会执行宿主同步。`kv` 仍调用 `Sync` 并在文档中说明平台行为，未引入 FFI 绕过。
+- **Lin 0.21.0 Linux 上的 `Sync`**：`std.fs.File.Sync` 在 Linux 上现已执行 `fflush` + `fileno` + `fsync`（Lin `0.21.0` 已修复，原记录于工作区 `LIN_ISSUES.md #ISSUE-065`），与 macOS/Windows 持久化语义一致。`kv@0.2.0` 同时移除了针对 Lin `0.20.2` 的双句柄读绕过（`#ISSUE-073`），改为单读写句柄并在读写切换时显式 `Seek`。目前仍未在 `Rename` 后执行目录 `fsync`。
 - **只读打开截断文件**：只读模式仅在内存中恢复有效前缀，不重写文件；之后以可写模式重新打开可执行截断重写。
 - **上限/格式**：记录头部长度字段为 32 位；除 magic/flags 外没有格式版本或迁移；`Keys()` 顺序未定义。不支持变更期间的活动迭代器（请用 `Keys()` 快照 + `Get`）。
 
