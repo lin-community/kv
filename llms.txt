@@ -1,0 +1,66 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_FS`]
+Pure-Lin CRC32C (Castagnoli, reflected polynomial `0x82F63B78`) checksum.
+- `pub const CRC32C_POLY: U32` — Reflected Castagnoli polynomial (`0x82F63B78`).
+- `pub fun Crc32cUpdate(initial: U32, data: Slice[U8]) -> U32` — Incrementally updates a CRC32C checksum over `data`.
+- `pub fun Crc32c(data: Slice[U8]) -> U32` — Computes the CRC32C checksum over all bytes in `data`.
+- `pub enum KvErrorKind { InvalidKey KeyTooLarge ValueTooLarge Corrupt Closed ReadOnly Io InvalidConfig }` — Error category returned by `kv` APIs.
+- `pub fun KvErrorKind.ToString(self) -> String`
+- `pub struct KvError { pub kind: KvErrorKind pub message: String }` — Structured error returned by every fallible `kv` operation.
+- `pub fun KvError.New(kind: KvErrorKind, message: String) -> KvError` — Creates an error with an explicit kind and human-readable message.
+- `pub fun KvError.Kind(self) -> KvErrorKind` — Returns the structured error kind.
+- `pub fun KvError.ToString(self) -> String` — Returns a single-line diagnostic prefixed with `"kv: "`.
+- `pub const DEFAULT_MAX_KEY_BYTES: I64` — Default maximum key size in bytes (4 KiB).
+- `pub const DEFAULT_MAX_VALUE_BYTES: I64` — Default maximum value size in bytes (16 MiB).
+- `pub struct KvOptions { pub maxKeyBytes: I64 pub maxValueBytes: I64 pub readOnly: Bool }` — Options configuring a `Kv` store instance.
+- `pub fun KvOptions.Default() -> KvOptions` — Returns default options (`maxKeyBytes = 4 KiB`, `maxValueBytes = 16 MiB`, writable).
+- `pub fun KvOptions.New(maxKeyBytes: I64, maxValueBytes: I64) -> KvOptions` — Creates options with explicit key/value byte limits and read-write mode.
+- `pub fun KvOptions.ReadOnly() -> KvOptions` — Creates read-only options with default limits.
+- `pub fun KvOptions.Validate(self) -> Result[Unit,KvError]` — Validates that configured limits are sane.
+- `pub struct RecordPos { pub offset: I64 pub size: I64 }` — Location of a live value in the data log (value offset and byte length).
+- `pub struct Kv { /* private fields */ }` — Options configuring a `Kv` store instance.
+- `pub fun OpenWith(path: String, opts: KvOptions) -> Result[Kv,KvError]`
+- `pub fun Open(path: String) -> Result[Kv,KvError]` — Opens (or creates) a writable store at `path` with default limits.
+- `pub fun Kv.Path(self) -> String` — Store path backing this instance.
+- `pub fun Kv.IsClosed(self) -> Bool` — Returns `true` after `Close` has been called.
+- `pub fun Kv.Put(self, key: String, value: Slice[U8]) -> Result[Unit,KvError]` — Inserts or overwrites `key` with raw `value` bytes (appends to the data log).
+- `pub fun Kv.PutString(self, key: String, value: String) -> Result[Unit,KvError]` — Inserts or overwrites `key` with the UTF-8 bytes of `value`.
+- `pub fun Kv.Get(self, key: String) -> Result[Option[List[U8]],KvError]` — Reads the latest value for `key`, or `.None` when absent.
+- `pub fun Kv.Has(self, key: String) -> Result[Bool,KvError]` — Returns `true` when `key` currently has a live value.
+- `pub fun Kv.Delete(self, key: String) -> Result[Unit,KvError]` — Deletes `key` by appending a tombstone record (idempotent when already absent).
+- `pub fun Kv.Count(self) -> Result[I64,KvError]` — Number of live keys currently indexed.
+- `pub fun Kv.Keys(self) -> Result[List[String],KvError]` — Snapshot list of live keys.
+- `pub fun Kv.Sync(self) -> Result[Unit,KvError]` — Flushes buffered writes and fsyncs where supported by the host runtime.
+- `pub fun Kv.Compact(self) -> Result[Unit,KvError]` — Rewrites the data log with only live records, then atomically replaces the original file.
+- `pub fun Kv.Close(self)` — Closes the underlying file handle. Idempotent.
+- `pub const HEADER_SIZE: I64` — Size in bytes of the fixed record header.
+- `pub const MAGIC_0: U8` — Record magic byte 0 (`'K'`).
+- `pub const MAGIC_1: U8` — Record magic byte 1 (`'V'`).
+- `pub const FLAG_TOMBSTONE: U8` — Flag bit marking a delete tombstone.
+- `pub struct RecordHeader { pub crc: U32 pub flags: U8 pub keyLen: I64 pub valLen: I64 }` — Decoded fixed header of one log record.
+- `pub fun RecordSize(keyLen: I64, valLen: I64) -> I64` — Returns total encoded size for a record with `keyLen` key bytes and `valLen` value bytes.
+- `pub fun IsTombstone(flags: U8) -> Bool` — Returns `true` when `flags` marks a tombstone record.
+- `pub fun IsTrailerHeader(header: RecordHeader) -> Bool` — Returns `true` when `header` is the internal empty-key tombstone trailer written by `Compact`.
+- `pub fun ReadU32LE(bytes: Slice[U8], off: I64) -> U32` — Reads a little-endian `U32` from `bytes[off..off+4]`.
+- `pub fun WriteU32LE(out: List[U8], off: I64, value: U32)` — Writes a little-endian `U32` into `out[off..off+4]`.
+- `pub fun AppendU32LE(out: List[U8], value: U32)` — Appends a little-endian `U32` to `out`.
+- `pub fun EncodeRecord(flags: U8, key: Slice[U8], value: Slice[U8]) -> List[U8]` — Encodes one complete log record with a CRC32C checksum over `[flags..value]`.
+- `pub fun EncodeTombstone(key: Slice[U8]) -> List[U8]` — Encodes a delete tombstone record for non-empty `key`.
+- `pub fun EncodeTrailer() -> List[U8]` — Encodes the internal empty-key compaction trailer sentinel.
+- `pub fun DecodeHeader(header: Slice[U8]) -> Result[RecordHeader,KvError]` — Decodes and structurally validates a fixed 15-byte record header.
+- `pub fun VerifyRecordCrc(header: Slice[U8], body: Slice[U8], expected: U32) -> Bool` — Recomputes the record CRC32C over `header[6..15]` followed by `body` and compares to the header.
+

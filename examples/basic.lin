@@ -1,0 +1,7 @@
+import kv
+
+pub fun Main() -> I64 {
+	let opts = kv.KvOptions{}
+	Println("kv maxKeyBytes=" + opts.maxKeyBytes.ToString())
+	0
+}
