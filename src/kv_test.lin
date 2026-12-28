@@ -430,3 +430,68 @@ fun TestErrorToStringAndIdempotentClose(t: ^testing.Test) {
 	let eHas = KvTestExpectErr(t, store.Has("k"), "Has closed")
 	t.Equal(eHas.kind, KvErrorKind.Closed, "Has closed kind")
 }
+
+@Test
+fun TestGetIntoAndPrefixRangeScan(t: ^testing.Test) {
+	let p = KvTestPath(t, "scan.kv")
+	let store = match Open(p) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("open scan.kv: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		store.Close()
+		_ = fs.Remove(p)
+	}
+	let puts: List[struct(String, String)] = [
+		.("user:03", "carol"), .("user:01", "alice"), .("user:02", "bob"), .("order:01", "o1"),
+		.("zebra", "z"),
+	]
+	for kvp in puts {
+		match store.PutString(kvp.0, kvp.1) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("put failed: " + e.ToString())
+		}
+	}
+
+	// Zero-alloc GetInto hit and miss semantics.
+	let dst = List[U8].WithCapacity(64)
+	match store.GetInto("user:02", dst) {
+		.Ok(hit) => t.Assert(hit, "GetInto existing key")
+		.Err(e) => t.Fail("GetInto hit failed: " + e.ToString())
+	}
+	t.Equal(String.FromBytes(dst.AsSlice()), "bob")
+	match store.GetInto("missing", dst) {
+		.Ok(hit) => t.Assert(!hit, "GetInto missing key")
+		.Err(e) => t.Fail("GetInto miss failed: " + e.ToString())
+	}
+	t.Equal(String.FromBytes(dst.AsSlice()), "bob", "GetInto miss leaves dst untouched")
+
+	// Lexicographically sorted KeysWithPrefix.
+	match store.KeysWithPrefix("user:") {
+		.Ok(users) => {
+			t.Equal(users.Len(), 3)
+			t.Equal(users[0], "user:01")
+			t.Equal(users[1], "user:02")
+			t.Equal(users[2], "user:03")
+		}
+		.Err(e) => t.Fail("KeysWithPrefix failed: " + e.ToString())
+	}
+
+	// Half-open ScanRange [startKey, endKey).
+	match store.ScanRange("user:01", "user:03") {
+		.Ok(ranged) => {
+			t.Equal(ranged.Len(), 2)
+			t.Equal(ranged[0], "user:01")
+			t.Equal(ranged[1], "user:02")
+		}
+		.Err(e) => t.Fail("ScanRange failed: " + e.ToString())
+	}
+
+	match store.ScanRange("z", "a") {
+		.Ok(emptyRange) => t.Equal(emptyRange.Len(), 0)
+		.Err(e) => t.Fail("empty ScanRange failed: " + e.ToString())
+	}
+}

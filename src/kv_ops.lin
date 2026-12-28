@@ -12,7 +12,9 @@ fun DeleteLocked(st: ^KvState, key: String) -> Unit ! KvError {
 	}
 	let keyBytes = key.Bytes()
 	try ValidateKeyBytes(keyBytes, (*st).maxKeyBytes)
-	let rec = EncodeTombstone(keyBytes)
+	let rec = (*st).writeBuf
+	EncodeRecordInto(rec, FLAG_TOMBSTONE, keyBytes, b"")
+	let recLen = rec.Len()
 	let recSlice = rec.AsSlice()
 	let offset = (*st).endOffset
 	var f = (*st).file
@@ -37,8 +39,8 @@ fun DeleteLocked(st: ^KvState, key: String) -> Unit ! KvError {
 			return .Err(e)
 		}
 	}
-	(*st).filePos = offset + rec.Len()
-	(*st).endOffset = offset + rec.Len()
+	(*st).filePos = offset + recLen
+	(*st).endOffset = offset + recLen
 	(*st).lastWasRead = false
 	let idx = (*st).index
 	_ = idx.Delete(key)
@@ -78,25 +80,43 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 	let idx = (*st).index
 	let keys = idx.Keys()
 	let newIndex = Map[String, RecordPos].New()
+	let readBuf = List[U8].WithCapacity(4096)
+	let writeBuf = (*st).writeBuf
 	var newOffset: I64 = 0
 	for key in keys {
 		let pos = match idx.Get(key) {
 			.Some(p) => p
 			.None => continue
 		}
-		let value = match ReadAtOffset(var src, pos.offset, pos.size) {
-			.Ok(v) => v
-			.Err(e) => {
+		readBuf.Clear()
+		if pos.size > 0 {
+			readBuf.Reserve(pos.size)
+			match SeekFile(var src, pos.offset) {
+				.Ok(_) => .()
+				.Err(e) => {
+					CloseFileQuiet(dst)
+					_ = fs.Remove(tmp)
+					return .Err(e)
+				}
+			}
+			let got = match ReadUpTo(var src, readBuf, pos.size) {
+				.Ok(n) => n
+				.Err(e) => {
+					CloseFileQuiet(dst)
+					_ = fs.Remove(tmp)
+					return .Err(e)
+				}
+			}
+			if got != pos.size {
 				CloseFileQuiet(dst)
 				_ = fs.Remove(tmp)
-				return .Err(e)
+				return .Err(KvError.New(.Corrupt, "unexpected EOF reading value at offset " + pos.offset.ToString()))
 			}
 		}
 		let keyBytes = key.Bytes()
-		let valueSlice = value.AsSlice()
-		let rec = EncodeRecord(0u8, keyBytes, valueSlice)
-		let recSlice = rec.AsSlice()
-		match WriteAllFile(var dst, recSlice) {
+		EncodeRecordInto(writeBuf, 0u8, keyBytes, readBuf.AsSlice())
+		let recLen = writeBuf.Len()
+		match WriteAllFile(var dst, writeBuf.AsSlice()) {
 			.Ok(_) => .()
 			.Err(e) => {
 				CloseFileQuiet(dst)
@@ -106,11 +126,11 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 		}
 		let valueOffset = newOffset + HEADER_SIZE + keyBytes.Len()
 		newIndex.Set(key, RecordPos{ offset: valueOffset; size: pos.size })
-		newOffset += rec.Len()
+		newOffset += recLen
 	}
-	let trailer = EncodeTrailer()
-	let trailerSlice = trailer.AsSlice()
-	match WriteAllFile(var dst, trailerSlice) {
+	EncodeRecordInto(writeBuf, FLAG_TOMBSTONE, b"", b"")
+	let trailerLen = writeBuf.Len()
+	match WriteAllFile(var dst, writeBuf.AsSlice()) {
 		.Ok(_) => .()
 		.Err(e) => {
 			CloseFileQuiet(dst)
@@ -118,7 +138,7 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 			return .Err(e)
 		}
 	}
-	newOffset += trailer.Len()
+	newOffset += trailerLen
 	match dst.Sync() {
 		.Ok(_) => .()
 		.Err(e) => {
@@ -174,6 +194,111 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 	.Ok(.())
 }
 
+fun SortStringsAsc(items: List[String]) {
+	let n = items.Len()
+	if n <= 1 {
+		return
+	}
+	var start = n >> 1
+	for start > 0 {
+		start -= 1
+		var root = start
+		for true {
+			let left = (root << 1) + 1
+			if left >= n {
+				break
+			}
+			var swapIdx = root
+			if items[swapIdx] < items[left] {
+				swapIdx = left
+			}
+			let right = left + 1
+			if right < n && items[swapIdx] < items[right] {
+				swapIdx = right
+			}
+			if swapIdx == root {
+				break
+			}
+			let tmp = items[root]
+			items.Set(root, items[swapIdx])
+			items.Set(swapIdx, tmp)
+			root = swapIdx
+		}
+	}
+	var end = n - 1
+	for end > 0 {
+		let tmp = items[end]
+		items.Set(end, items[0])
+		items.Set(0, tmp)
+		var root: I64 = 0
+		for true {
+			let left = (root << 1) + 1
+			if left >= end {
+				break
+			}
+			var swapIdx = root
+			if items[swapIdx] < items[left] {
+				swapIdx = left
+			}
+			let right = left + 1
+			if right < end && items[swapIdx] < items[right] {
+				swapIdx = right
+			}
+			if swapIdx == root {
+				break
+			}
+			let t2 = items[root]
+			items.Set(root, items[swapIdx])
+			items.Set(swapIdx, t2)
+			root = swapIdx
+		}
+		end -= 1
+	}
+}
+
+fun KeysWithPrefixLocked(st: ^KvState, prefix: String) -> List[String] ! KvError {
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
+	let all = (*st).index.Keys()
+	let out = List[String].New()
+	var i: I64 = 0
+	let n = all.Len()
+	for i < n {
+		let k = all[i]
+		if prefix.Len() == 0 || k.StartsWith(prefix) {
+			out.Push(k)
+		}
+		i += 1
+	}
+	SortStringsAsc(out)
+	.Ok(out)
+}
+
+fun ScanRangeLocked(st: ^KvState, startKey: String, endKey: String) -> List[String] ! KvError {
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
+	let out = List[String].New()
+	if endKey.Len() > 0 && startKey >= endKey {
+		return .Ok(out)
+	}
+	let all = (*st).index.Keys()
+	var i: I64 = 0
+	let n = all.Len()
+	for i < n {
+		let k = all[i]
+		let geStart = startKey.Len() == 0 || k >= startKey
+		let ltEnd = endKey.Len() == 0 || k < endKey
+		if geStart && ltEnd {
+			out.Push(k)
+		}
+		i += 1
+	}
+	SortStringsAsc(out)
+	.Ok(out)
+}
+
 def Kv {
 	/// Store path backing this instance.
 	pub fun Path(self) -> String {
@@ -204,6 +329,16 @@ def Kv {
 		let st = self.state
 		LockState(st)
 		let r = PutLocked(st, key, bytes)
+		UnlockState(st)
+		r
+	}
+
+	/// Reads the latest value for `key` into caller-provided `dst` (clears `dst` on hit;
+	/// returns `false` without mutating `dst` when absent). Zero-alloc once `dst` has capacity.
+	pub fun GetInto(self, key: String, dst: List[U8]) -> Bool ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = GetIntoLocked(st, key, dst)
 		UnlockState(st)
 		r
 	}
@@ -249,6 +384,25 @@ def Kv {
 		let st = self.state
 		LockState(st)
 		let r = KeysLocked(st)
+		UnlockState(st)
+		r
+	}
+
+	/// Returns all live keys starting with `prefix`, sorted lexicographically ascending.
+	pub fun KeysWithPrefix(self, prefix: String) -> List[String] ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = KeysWithPrefixLocked(st, prefix)
+		UnlockState(st)
+		r
+	}
+
+	/// Returns all live keys in half-open lexicographic range `[startKey, endKey)`, sorted ascending.
+	/// Empty `startKey` is unbounded below; empty `endKey` is unbounded above.
+	pub fun ScanRange(self, startKey: String, endKey: String) -> List[String] ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = ScanRangeLocked(st, startKey, endKey)
 		UnlockState(st)
 		r
 	}

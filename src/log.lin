@@ -29,21 +29,25 @@ pub struct RecordHeader {
 }
 
 /// Returns total encoded size for a record with `keyLen` key bytes and `valLen` value bytes.
+@NoGC
 pub fun RecordSize(keyLen: I64, valLen: I64) -> I64 {
 	HEADER_SIZE + keyLen + valLen
 }
 
 /// Returns `true` when `flags` marks a tombstone record.
+@NoGC
 pub fun IsTombstone(flags: U8) -> Bool {
 	(flags & FLAG_TOMBSTONE) != 0u8
 }
 
 /// Returns `true` when `header` is the internal empty-key tombstone trailer written by `Compact`.
+@NoGC
 pub fun IsTrailerHeader(header: RecordHeader) -> Bool {
 	header.flags == FLAG_TOMBSTONE && header.keyLen == 0 && header.valLen == 0
 }
 
 /// Reads a little-endian `U32` from `bytes[off..off+4]`.
+@NoGC
 pub fun ReadU32LE(bytes: Slice[U8], off: I64) -> U32 {
 	(bytes[off] as U32) | ((bytes[off + 1] as U32) << 8) | ((bytes[off + 2] as U32) << 16) |
 		((bytes[off + 3] as U32) << 24)
@@ -65,27 +69,64 @@ pub fun AppendU32LE(out: List[U8], value: U32) {
 	out.Push(((value >> 24) & 0xFFu32) as U8)
 }
 
-/// Encodes one complete log record with a CRC32C checksum over `[flags..value]`.
-pub fun EncodeRecord(flags: U8, key: Slice[U8], value: Slice[U8]) -> List[U8] {
+/// Encodes one complete log record directly into caller buffer `out` (appends after clearing `out`,
+/// achieving `0 B/op`, `0 allocs/op` once `out` has sufficient capacity).
+pub fun EncodeRecordInto(out: List[U8], flags: U8, key: Slice[U8], value: Slice[U8]) {
 	let keyLen = key.Len()
 	let valLen = value.Len()
 	let total = RecordSize(keyLen, valLen)
-	let out = List[U8].WithCapacity(total)
-	out.Push(MAGIC_0)
-	out.Push(MAGIC_1)
-	out.Push(0u8)
-	out.Push(0u8)
-	out.Push(0u8)
-	out.Push(0u8)
-	out.Push(flags)
-	AppendU32LE(out, keyLen as U32)
-	AppendU32LE(out, valLen as U32)
-	out.AppendSlice(key)
-	out.AppendSlice(value)
+	out.Clear()
+	out.Reserve(total)
+	let k32 = keyLen as U32
+	let v32 = valLen as U32
+	// Write 15-byte header in a single fixed pass, then bulk-append key and value.
+	fixed (out) {
+		// SAFETY: `out.Clear()` + `out.Reserve(total)` guarantees capacity >= `total >= HEADER_SIZE (15)`;
+		// `SetLen(HEADER_SIZE)` exposes bytes `0..15` which are all initialized immediately below.
+		unsafe {
+			out.SetLen(HEADER_SIZE)
+			let p = out.AsPtr()
+			p[0] = MAGIC_0
+			p[1] = MAGIC_1
+			p[2] = 0u8
+			p[3] = 0u8
+			p[4] = 0u8
+			p[5] = 0u8
+			p[6] = flags
+			p[7] = (k32 & 0xFFu32) as U8
+			p[8] = ((k32 >> 8) & 0xFFu32) as U8
+			p[9] = ((k32 >> 16) & 0xFFu32) as U8
+			p[10] = ((k32 >> 24) & 0xFFu32) as U8
+			p[11] = (v32 & 0xFFu32) as U8
+			p[12] = ((v32 >> 8) & 0xFFu32) as U8
+			p[13] = ((v32 >> 16) & 0xFFu32) as U8
+			p[14] = ((v32 >> 24) & 0xFFu32) as U8
+		}
+	}
+	if keyLen > 0 {
+		out.AppendSlice(key)
+	}
+	if valLen > 0 {
+		out.AppendSlice(value)
+	}
 	let encoded = out.AsSlice()
-	let meta = encoded[6..encoded.Len()]
-	let crc = Crc32c(meta)
-	WriteU32LE(out, 2, crc)
+	let crc = Crc32c(encoded[6..encoded.Len()])
+	fixed (out) {
+		// SAFETY: `out.Len() == total >= 15`; indices `2..6` are strictly in-bounds.
+		unsafe {
+			let p = out.AsPtr()
+			p[2] = (crc & 0xFFu32) as U8
+			p[3] = ((crc >> 8) & 0xFFu32) as U8
+			p[4] = ((crc >> 16) & 0xFFu32) as U8
+			p[5] = ((crc >> 24) & 0xFFu32) as U8
+		}
+	}
+}
+
+/// Encodes one complete log record with a CRC32C checksum over `[flags..value]`.
+pub fun EncodeRecord(flags: U8, key: Slice[U8], value: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(RecordSize(key.Len(), value.Len()))
+	EncodeRecordInto(out, flags, key, value)
 	out
 }
 

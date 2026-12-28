@@ -69,6 +69,7 @@ struct KvState {
 	lock: Channel[Bool]
 	file: fs.File
 	index: Map[String, RecordPos]
+	writeBuf: List[U8]
 	endOffset: I64
 	filePos: I64
 	lastWasRead: Bool
@@ -417,6 +418,7 @@ pub fun OpenWith(path: String, opts: KvOptions) -> Kv ! KvError {
 		lock: sem
 		file: file
 		index: scan.index
+		writeBuf: List[U8].WithCapacity(4096)
 		endOffset: endOffset
 		filePos: endOffset
 		lastWasRead: false
@@ -466,7 +468,9 @@ fun PutLocked(st: ^KvState, key: String, value: Slice[U8]) -> Unit ! KvError {
 	let keyBytes = key.Bytes()
 	try ValidateKeyBytes(keyBytes, (*st).maxKeyBytes)
 	try ValidateValueBytes(value, (*st).maxValueBytes)
-	let rec = EncodeRecord(0u8, keyBytes, value)
+	let rec = (*st).writeBuf
+	EncodeRecordInto(rec, 0u8, keyBytes, value)
+	let recLen = rec.Len()
 	let recSlice = rec.AsSlice()
 	let offset = (*st).endOffset
 	var f = (*st).file
@@ -491,13 +495,57 @@ fun PutLocked(st: ^KvState, key: String, value: Slice[U8]) -> Unit ! KvError {
 			return .Err(e)
 		}
 	}
-	(*st).filePos = offset + rec.Len()
-	(*st).endOffset = offset + rec.Len()
+	// Release oversized scratch capacity after unusually large values (> 64 KiB).
+	if recLen > 65536 {
+		(*st).writeBuf = List[U8].WithCapacity(4096)
+	}
+	(*st).filePos = offset + recLen
+	(*st).endOffset = offset + recLen
 	(*st).lastWasRead = false
 	let valueOffset = offset + HEADER_SIZE + keyBytes.Len()
 	let idx = (*st).index
 	idx.Set(key, RecordPos{ offset: valueOffset; size: value.Len() })
 	.Ok(.())
+}
+
+fun GetIntoLocked(st: ^KvState, key: String, dst: List[U8]) -> Bool ! KvError {
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
+	let keyBytes = key.Bytes()
+	try ValidateKeyBytes(keyBytes, (*st).maxKeyBytes)
+	let idx = (*st).index
+	let pos = match idx.Get(key) {
+		.Some(p) => p
+		.None => return .Ok(false)
+	}
+	dst.Clear()
+	if pos.size == 0 {
+		return .Ok(true)
+	}
+	dst.Reserve(pos.size)
+	var f = (*st).file
+	if (*st).filePos != pos.offset || !(*st).lastWasRead {
+		match SeekFile(var f, pos.offset) {
+			.Ok(_) => {
+				(*st).filePos = pos.offset
+			}
+			.Err(e) => {
+				(*st).filePos = -1
+				(*st).lastWasRead = false
+				return .Err(e)
+			}
+		}
+	}
+	let got = try ReadUpTo(var f, dst, pos.size)
+	if got != pos.size {
+		(*st).filePos = -1
+		(*st).lastWasRead = false
+		return .Err(KvError.New(.Corrupt, "unexpected EOF reading value at offset " + pos.offset.ToString()))
+	}
+	(*st).filePos = pos.offset + pos.size
+	(*st).lastWasRead = true
+	.Ok(true)
 }
 
 fun GetLocked(st: ^KvState, key: String) -> ?List[U8] ! KvError {

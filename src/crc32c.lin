@@ -211,7 +211,7 @@ pub fun Crc32cUpdate(initial: U32, data: Slice[U8]) -> U32 {
 	var crc: U32 = initial ^ 0xFFFFFFFFu32
 	var i: I64 = 0
 	let n = data.Len()
-	for i + 4 <= n {
+	for n - i >= 4 {
 		let word: U32 = (data[i] as U32) | ((data[i + 1] as U32) << 8) | ((data[i + 2] as U32) << 16) |
 			((data[i + 3] as U32) << 24)
 		let x = crc ^ word
