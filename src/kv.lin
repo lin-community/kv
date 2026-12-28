@@ -131,11 +131,15 @@ fun ReadUpTo(var file: fs.File, buf: List[U8], want: I64) -> I64 ! KvError {
 		let n = match file.Read(buf, need) {
 			.Ok(n) => n
 			.Err(e) => {
-				if e.kind == .Interrupted { continue }
+				if e.kind == .Interrupted {
+					continue
+				}
 				return .Err(WrapIo("read failed", e))
 			}
 		}
-		if n <= 0 { break }
+		if n <= 0 {
+			break
+		}
 		got += n
 	}
 	.Ok(got)
@@ -148,7 +152,9 @@ fun WriteAllFile(var file: fs.File, data: Slice[U8]) -> Unit ! KvError {
 		let n = match file.Write(data[written..total]) {
 			.Ok(n) => n
 			.Err(e) => {
-				if e.kind == .Interrupted { continue }
+				if e.kind == .Interrupted {
+					continue
+				}
 				return .Err(WrapIo("write failed", e))
 			}
 		}
@@ -169,7 +175,9 @@ fun SeekFile(var file: fs.File, offset: I64) -> Unit ! KvError {
 
 fun ReadAtOffset(var file: fs.File, offset: I64, size: I64) -> List[U8] ! KvError {
 	let out = List[U8].WithCapacity(size)
-	if size == 0 { return .Ok(out) }
+	if size == 0 {
+		return .Ok(out)
+	}
 	try SeekFile(var file, offset)
 	let got = try ReadUpTo(var file, out, size)
 	if got != size {
@@ -202,9 +210,15 @@ fun ScanExisting(var file: fs.File, maxKeyBytes: I64, maxValueBytes: I64) -> Sca
 	for offset < fileSize {
 		headerBuf.Clear()
 		let headerAvail = fileSize - offset
-		let headerWant = if headerAvail < HEADER_SIZE { headerAvail } else { HEADER_SIZE }
+		let headerWant = if headerAvail < HEADER_SIZE {
+			headerAvail
+		} else {
+			HEADER_SIZE
+		}
 		let hn = try ReadUpTo(var file, headerBuf, headerWant)
-		if hn == 0 { break }
+		if hn == 0 {
+			break
+		}
 		if hn < HEADER_SIZE {
 			needsTruncate = true
 			break
@@ -215,10 +229,16 @@ fun ScanExisting(var file: fs.File, maxKeyBytes: I64, maxValueBytes: I64) -> Sca
 			.Err(e) => return .Err(e)
 		}
 		if hdr.keyLen > maxKeyBytes {
-			return .Err(KvError.New(.Corrupt, "record key length " + hdr.keyLen.ToString() + " exceeds limit at offset " + offset.ToString()))
+			return .Err(KvError.New(
+				.Corrupt,
+				"record key length " + hdr.keyLen.ToString() + " exceeds limit at offset " + offset.ToString(),
+			))
 		}
 		if hdr.valLen > maxValueBytes {
-			return .Err(KvError.New(.Corrupt, "record value length " + hdr.valLen.ToString() + " exceeds limit at offset " + offset.ToString()))
+			return .Err(KvError.New(
+				.Corrupt,
+				"record value length " + hdr.valLen.ToString() + " exceeds limit at offset " + offset.ToString(),
+			))
 		}
 		if hdr.keyLen == 0 && hdr.valLen == 0 && IsTombstone(hdr.flags) {
 			if !VerifyRecordCrc(headerSlice, noBodySlice, hdr.crc) {
@@ -354,7 +374,9 @@ fun OpenReadWrite(path: String) -> fs.File ! KvError {
 
 pub fun OpenWith(path: String, opts: KvOptions) -> Kv ! KvError {
 	try opts.Validate()
-	if path.Len() == 0 { return .Err(KvError.New(.Io, "path must not be empty")) }
+	if path.Len() == 0 {
+		return .Err(KvError.New(.Io, "path must not be empty"))
+	}
 	var file = if opts.readOnly {
 		match fs.File.Open(path) {
 			.Ok(f) => f
@@ -370,7 +392,7 @@ pub fun OpenWith(path: String, opts: KvOptions) -> Kv ! KvError {
 			return .Err(e)
 		}
 	}
-	var endOffset = scan.endOffset
+	let endOffset = scan.endOffset
 	if scan.needsTruncate && !opts.readOnly {
 		CloseFileQuiet(file)
 		try RewritePrefix(path, endOffset)
@@ -409,7 +431,9 @@ pub fun Open(path: String) -> Kv ! KvError {
 }
 
 fun HasLocked(st: ^KvState, key: String) -> Bool ! KvError {
-	if (*st).closed { return .Err(KvError.New(.Closed, "store is closed")) }
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
 	let keyBytes = key.Bytes()
 	try ValidateKeyBytes(keyBytes, (*st).maxKeyBytes)
 	let idx = (*st).index
@@ -417,19 +441,25 @@ fun HasLocked(st: ^KvState, key: String) -> Bool ! KvError {
 }
 
 fun CountLocked(st: ^KvState) -> I64 ! KvError {
-	if (*st).closed { return .Err(KvError.New(.Closed, "store is closed")) }
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
 	let idx = (*st).index
 	.Ok(idx.Len())
 }
 
 fun KeysLocked(st: ^KvState) -> List[String] ! KvError {
-	if (*st).closed { return .Err(KvError.New(.Closed, "store is closed")) }
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
 	let idx = (*st).index
 	.Ok(idx.Keys())
 }
 
 fun PutLocked(st: ^KvState, key: String, value: Slice[U8]) -> Unit ! KvError {
-	if (*st).closed { return .Err(KvError.New(.Closed, "store is closed")) }
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
 	if (*st).readOnly {
 		return .Err(KvError.New(.ReadOnly, "store was opened read-only"))
 	}
@@ -471,7 +501,9 @@ fun PutLocked(st: ^KvState, key: String, value: Slice[U8]) -> Unit ! KvError {
 }
 
 fun GetLocked(st: ^KvState, key: String) -> ?List[U8] ! KvError {
-	if (*st).closed { return .Err(KvError.New(.Closed, "store is closed")) }
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
 	let keyBytes = key.Bytes()
 	try ValidateKeyBytes(keyBytes, (*st).maxKeyBytes)
 	let idx = (*st).index

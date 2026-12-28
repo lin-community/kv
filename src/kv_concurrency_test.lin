@@ -12,10 +12,14 @@ fun KvConcPath(t: ^testing.Test, name: String) -> String {
 
 fun KvConcBytesEqString(bytes: List[U8], expected: String) -> Bool {
 	let b = expected.Bytes()
-	if bytes.Len() != b.Len() { return false }
+	if bytes.Len() != b.Len() {
+		return false
+	}
 	var i: I64 = 0
 	for i < bytes.Len() {
-		if bytes[i] != b[i] { return false }
+		if bytes[i] != b[i] {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -124,11 +128,7 @@ fun TestConcurrentMixedPutGetDelete(t: ^testing.Test) {
 				}
 				i += 1
 			}
-			if ok {
-				1
-			} else {
-				0
-			}
+			if ok { 1 } else { 0 }
 		})
 		w += 1
 	}

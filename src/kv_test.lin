@@ -46,10 +46,14 @@ fun KvTestPutBytes(t: ^testing.Test, store: Kv, key: String, value: List[U8]) {
 }
 
 fun KvTestBytesEqualListSlice(a: List[U8], b: Slice[U8]) -> Bool {
-	if a.Len() != b.Len() { return false }
+	if a.Len() != b.Len() {
+		return false
+	}
 	var i: I64 = 0
 	for i < a.Len() {
-		if a[i] != b[i] { return false }
+		if a[i] != b[i] {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -57,10 +61,14 @@ fun KvTestBytesEqualListSlice(a: List[U8], b: Slice[U8]) -> Bool {
 
 fun KvTestBytesEqualString(a: List[U8], expected: String) -> Bool {
 	let b = expected.Bytes()
-	if a.Len() != b.Len() { return false }
+	if a.Len() != b.Len() {
+		return false
+	}
 	var i: I64 = 0
 	for i < a.Len() {
-		if a[i] != b[i] { return false }
+		if a[i] != b[i] {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -328,7 +336,11 @@ fun TestCompactPreservesLiveAndShrinks(t: ^testing.Test) {
 	t.Equal(KvTestExpectOk(t, store.Count(), "Count after compact"), 150, "count after compact")
 	i = 0
 	for i < 150 {
-		let expected = if i < 50 { "new-" + i.ToString() + "-payload-payload-payload" } else { "value-" + i.ToString() + "-payload-payload-payload" }
+		let expected = if i < 50 {
+			"new-" + i.ToString() + "-payload-payload-payload"
+		} else {
+			"value-" + i.ToString() + "-payload-payload-payload"
+		}
 		t.Equal(KvTestGetString(t, store, "k" + i.ToString()), expected, "compact value k" + i.ToString())
 		i += 1
 	}

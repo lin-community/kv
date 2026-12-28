@@ -181,12 +181,19 @@ fun TestAdversarialTruncatedHeaderRecovery(t: ^testing.Test) {
 		t.Equal(KvAdvOk(t, reopened.Count(), "count"), 2, "recover both keys for partial header " + part.ToString())
 		t.Equal(KvAdvGetString(t, reopened, "k1"), "v1", "k1 intact partial header " + part.ToString())
 		t.Equal(KvAdvGetString(t, reopened, "k2"), "v2", "k2 intact partial header " + part.ToString())
-		t.Assert(match reopened.Has("k3") {
-			.Ok(b) => !b
-			.Err(_) => false
-		}, "partial k3 absent")
+		t.Assert(
+			match reopened.Has("k3") {
+				.Ok(b) => !b
+				.Err(_) => false
+			},
+			"partial k3 absent",
+		)
 		reopened.Close()
-		t.Equal(KvAdvSize(t, p, "size after recovery"), base.Len(), "file truncated to valid prefix for header " + part.ToString())
+		t.Equal(
+			KvAdvSize(t, p, "size after recovery"),
+			base.Len(),
+			"file truncated to valid prefix for header " + part.ToString(),
+		)
 		t.Assert(!fs.Exists(p + ".trunc.tmp"), "trunc temp cleaned")
 		part += 1
 	}
@@ -210,7 +217,11 @@ fun TestAdversarialTruncatedBodyRecovery(t: ^testing.Test) {
 		t.Equal(KvAdvGetString(t, reopened, "k1"), "v1", "k1 intact partial body " + cut.ToString())
 		t.Assert(!(reopened.Has("bodykey").Ok() ?? true), "partial body key absent")
 		reopened.Close()
-		t.Equal(KvAdvSize(t, p, "size after recovery"), base.Len(), "body truncated to valid prefix cut " + cut.ToString())
+		t.Equal(
+			KvAdvSize(t, p, "size after recovery"),
+			base.Len(),
+			"body truncated to valid prefix cut " + cut.ToString(),
+		)
 	}
 	// Read-only open must recover in memory without modifying the truncated file.
 	let broken = KvAdvAppend(base, recSlice[0..HEADER_SIZE + 2])
@@ -352,7 +363,7 @@ fun TestAdversarialBoundariesAndPathErrors(t: ^testing.Test) {
 	let empty: List[U8] = []
 	let emptySlice = empty.AsSlice()
 	let keyA = KvAdvBytes("a")
-	let keySlice = keyA.AsSlice()
+	let _keySlice = keyA.AsSlice()
 	match store.Put("a", emptySlice) {
 		.Ok(_) => .()
 		.Err(e) => t.Fail("Put key1/value0 failed: " + e.ToString())

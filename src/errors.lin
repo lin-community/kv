@@ -48,7 +48,9 @@ def KvError {
 /// Returns a single-line diagnostic prefixed with `"kv: "`.
 def KvError: ToString {
 	pub fun ToString(self) -> String {
-		if self.message.Len() == 0 { return "kv: " + self.kind.ToString() }
+		if self.message.Len() == 0 {
+			return "kv: " + self.kind.ToString()
+		}
 		"kv: " + self.kind.ToString() + ": " + self.message
 	}
 }
