@@ -341,3 +341,101 @@ fun TestConcurrent8WorkersWithCompactionGetIntoAndScansRace(t: ^testing.Test) {
 	}
 	reopened.Close()
 }
+
+@Test
+fun TestConcurrentBatchWritesAndZeroAllocScansRace(t: ^testing.Test) {
+	let p = KvConcPath(t, "concurrent_batch.kv")
+	let store = match Open(p) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+	let workers: I64 = 8
+	let iters: I64 = 80
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workers {
+		let worker = w
+		let sharedStore = store
+		tasks.Push(spawn {
+			var ok = true
+			let scanDst = List[String].WithCapacity(32)
+			let valBuf = List[U8].WithCapacity(64)
+			var i: I64 = 0
+			for i < iters {
+				let b0 = KvStringEntry.New("b" + worker.ToString() + ":a", "v" + i.ToString())
+				let b1 = KvStringEntry.New("b" + worker.ToString() + ":b", "w" + i.ToString())
+				let batch: List[KvStringEntry] = [b0, b1]
+				match sharedStore.PutStringBatch(batch.AsSlice()) {
+					.Ok(_) => .()
+					.Err(_) => {
+						ok = false
+					}
+				}
+				if sharedStore.IsClosed() {
+					ok = false
+				}
+				if i % 8 == 0 {
+					let pfx = "b" + worker.ToString() + ":"
+					match sharedStore.ScanPrefixInto(pfx.Bytes(), scanDst) {
+						.Ok(_) => {
+							if scanDst.Len() != 2 {
+								ok = false
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+					let seenCnt = box 0
+					let feRes = sharedStore.ForEachPrefix(pfx.Bytes(), valBuf) { _, _ =>
+						*seenCnt += 1
+						true
+					}
+					match feRes {
+						.Ok(_) => {
+							if *seenCnt != 2 {
+								ok = false
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				if i % 16 == 15 {
+					let dels: List[String] = ["b" + worker.ToString() + ":b"]
+					match sharedStore.DeleteBatch(dels.AsSlice()) {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				if worker == 0 && i % 25 == 20 {
+					match sharedStore.Compact() {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				i += 1
+			}
+			if ok { 1 } else { 0 }
+		})
+		w += 1
+	}
+	var passed: I64 = 0
+	for task in tasks {
+		passed += task.Join()
+	}
+	t.Equal(passed, workers, "all 8 batch+scan workers succeeded")
+	store.Close()
+	t.Assert(store.IsClosed())
+	_ = fs.Remove(p)
+	_ = fs.Remove(p + ".compact.tmp")
+	_ = fs.Remove(p + ".trunc.tmp")
+}

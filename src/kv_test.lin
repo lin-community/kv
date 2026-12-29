@@ -495,3 +495,246 @@ fun TestGetIntoAndPrefixRangeScan(t: ^testing.Test) {
 		.Err(e) => t.Fail("empty ScanRange failed: " + e.ToString())
 	}
 }
+
+@Test
+fun TestBatchPutStringDeleteAndAtomicity(t: ^testing.Test) {
+	let p = KvTestPath(t, "batch.kv")
+	let opts = KvOptions.New(32, 64)
+	let store = match OpenWith(p, opts) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("OpenWith failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		store.Close()
+		_ = fs.Remove(p)
+		_ = fs.Remove(p + ".compact.tmp")
+		_ = fs.Remove(p + ".trunc.tmp")
+	}
+
+	// Empty batch is a valid no-op.
+	let emptyEntries: List[KvEntry] = []
+	t.AssertOk(store.PutBatch(emptyEntries.AsSlice()))
+	t.Equal(t.AssertOk(store.Count()), 0)
+
+	// PutBatch with duplicate key in same batch (last entry wins) + empty value.
+	let batch: List[KvEntry] = [
+		KvEntry.New("k1", b"first"), KvEntry.New("k2", b"second"), KvEntry.New("k1", b"updated"),
+		KvEntry.New("empty", b""),
+	]
+	t.AssertOk(store.PutBatch(batch.AsSlice()))
+	t.Equal(t.AssertOk(store.Count()), 3)
+	let dst = List[U8].WithCapacity(32)
+	t.Assert(t.AssertOk(store.GetInto("k1", dst)))
+	t.Equal(String.FromBytes(dst.AsSlice()), "updated")
+	t.Assert(t.AssertOk(store.GetInto("empty", dst)))
+	t.Equal(dst.Len(), 0)
+
+	// Fail-closed validation: bad entry in middle writes NOTHING.
+	let badBatch: List[KvEntry] = [
+		KvEntry.New("valid_before", b"should-not-persist"),
+		KvEntry.New("", b"boom"),
+		KvEntry.New("valid_after", b"also-not-persisted"),
+	]
+	match store.PutBatch(badBatch.AsSlice()) {
+		.Ok(_) => t.Fail("expected InvalidKey on empty key in PutBatch")
+		.Err(e) => t.Equal(e.Kind(), .InvalidKey)
+	}
+	t.Assert(!t.AssertOk(store.Has("valid_before")), "fail-closed PutBatch must not write prior entries")
+	t.Assert(!t.AssertOk(store.Has("valid_after")))
+
+	// Oversized value in PutStringBatch also fails closed.
+	let bigVal = "01234567890123456789012345678901234567890123456789012345678901234"
+	let badStrBatch: List[KvStringEntry] = [
+		KvStringEntry.New("s1", "ok"), KvStringEntry.New("s2", bigVal),
+	]
+	match store.PutStringBatch(badStrBatch.AsSlice()) {
+		.Ok(_) => t.Fail("expected ValueTooLarge in PutStringBatch")
+		.Err(e) => t.Equal(e.Kind(), .ValueTooLarge)
+	}
+	t.Assert(!t.AssertOk(store.Has("s1")))
+
+	// Valid PutStringBatch + DeleteBatch (including absent key).
+	let strBatch: List[KvStringEntry] = [
+		KvStringEntry.New("s1", "hello"),
+		KvStringEntry.New("s2", "世界"),
+	]
+	t.AssertOk(store.PutStringBatch(strBatch.AsSlice()))
+	t.Equal(t.AssertOk(store.Count()), 5)
+
+	let delKeys: List[String] = ["k2", "missing_key", "s1"]
+	t.AssertOk(store.DeleteBatch(delKeys.AsSlice()))
+	t.Equal(t.AssertOk(store.Count()), 3)
+	t.Assert(!t.AssertOk(store.Has("k2")))
+	t.Assert(!t.AssertOk(store.Has("s1")))
+	t.Assert(t.AssertOk(store.Has("s2")))
+
+	// Fail-closed DeleteBatch with empty key leaves existing keys intact.
+	let badDel: List[String] = ["s2", ""]
+	match store.DeleteBatch(badDel.AsSlice()) {
+		.Ok(_) => t.Fail("expected InvalidKey in DeleteBatch")
+		.Err(e) => t.Equal(e.Kind(), .InvalidKey)
+	}
+	t.Assert(t.AssertOk(store.Has("s2")), "fail-closed DeleteBatch must not delete prior keys")
+
+	// Reopen and verify full batch durability.
+	store.Close()
+	t.Assert(store.IsClosed())
+	match store.PutBatch(batch.AsSlice()) {
+		.Ok(_) => t.Fail("expected Closed error")
+		.Err(e) => t.Equal(e.Kind(), .Closed)
+	}
+
+	let ro = t.AssertOk(OpenWith(p, KvOptions{ maxKeyBytes: 32; maxValueBytes: 64; readOnly: true }))
+	defer {
+		ro.Close()
+	}
+	t.Equal(t.AssertOk(ro.Count()), 3)
+	t.Assert(t.AssertOk(ro.GetInto("s2", dst)))
+	t.Equal(String.FromBytes(dst.AsSlice()), "世界")
+	match ro.PutBatch(batch.AsSlice()) {
+		.Ok(_) => t.Fail("expected ReadOnly error")
+		.Err(e) => t.Equal(e.Kind(), .ReadOnly)
+	}
+}
+
+@Test
+fun TestZeroAllocScansAndForEachPrefix(t: ^testing.Test) {
+	let p = KvTestPath(t, "scans.kv")
+	let store = t.AssertOk(Open(p))
+	defer {
+		store.Close()
+		_ = fs.Remove(p)
+		_ = fs.Remove(p + ".compact.tmp")
+		_ = fs.Remove(p + ".trunc.tmp")
+	}
+
+	let items: List[KvStringEntry] = [
+		KvStringEntry.New("user:03", "charlie"),
+		KvStringEntry.New("item:02", "bolt"),
+		KvStringEntry.New("user:01", "alice"),
+		KvStringEntry.New("item:01", "nut"),
+		KvStringEntry.New("user:02", "bob"),
+	]
+	t.AssertOk(store.PutStringBatch(items.AsSlice()))
+
+	let keysDst = List[String].WithCapacity(8)
+	t.AssertOk(store.ScanPrefixInto(b"user:", keysDst))
+	t.Equal(keysDst.Len(), 3)
+	t.Equal(keysDst[0], "user:01")
+	t.Equal(keysDst[1], "user:02")
+	t.Equal(keysDst[2], "user:03")
+
+	// Reuse same dst for KeysWithPrefixInto (clears previous contents).
+	t.AssertOk(store.KeysWithPrefixInto("item:", keysDst))
+	t.Equal(keysDst.Len(), 2)
+	t.Equal(keysDst[0], "item:01")
+	t.Equal(keysDst[1], "item:02")
+
+	// Empty prefix returns all 5 keys sorted.
+	t.AssertOk(store.ScanPrefixInto(b"", keysDst))
+	t.Equal(keysDst.Len(), 5)
+	t.Equal(keysDst[0], "item:01")
+	t.Equal(keysDst[4], "user:03")
+
+	// ScanRangeInto and ScanRangeBytesInto.
+	t.AssertOk(store.ScanRangeInto("item:02", "user:03", keysDst))
+	t.Equal(keysDst.Len(), 3)
+	t.Equal(keysDst[0], "item:02")
+	t.Equal(keysDst[1], "user:01")
+	t.Equal(keysDst[2], "user:02")
+
+	t.AssertOk(store.ScanRangeBytesInto(b"user:02", b"", keysDst))
+	t.Equal(keysDst.Len(), 2)
+	t.Equal(keysDst[0], "user:02")
+	t.Equal(keysDst[1], "user:03")
+
+	t.AssertOk(store.ScanRangeBytesInto(b"z", b"a", keysDst))
+	t.Equal(keysDst.Len(), 0)
+
+	// ForEachPrefix with reused valBuf and early stop.
+	let valBuf = List[U8].WithCapacity(32)
+	let seen: List[String] = []
+	t.AssertOk(store.ForEachPrefix(b"user:", valBuf) { k, v =>
+		seen.Push(k + "=" + String.FromBytes(v))
+		seen.Len() < 2
+	})
+	t.Equal(seen.Len(), 2)
+	t.Equal(seen[0], "user:01=alice")
+	t.Equal(seen[1], "user:02=bob")
+}
+
+@Test
+fun TestBufferedRecoveryAndCompactWithLargeRecords(t: ^testing.Test) {
+	let p = KvTestPath(t, "large_buf.kv")
+	let store = t.AssertOk(Open(p))
+	defer {
+		_ = fs.Remove(p)
+		_ = fs.Remove(p + ".compact.tmp")
+		_ = fs.Remove(p + ".trunc.tmp")
+	}
+
+	// Write > 128 KiB of small records + a 96 KiB large record + overwrites + deletes
+	// to exercise 64 KiB buffer boundaries in both ScanExisting and Compact.
+	let smallVal = List[U8].WithCapacity(512)
+	var i: I64 = 0
+	for i < 512 {
+		smallVal.Push(((i * 7 + 3) % 251) as U8)
+		i += 1
+	}
+	let bigVal = List[U8].WithCapacity(98_304)
+	i = 0
+	for i < 98_304 {
+		bigVal.Push(((i * 13 + 5) % 251) as U8)
+		i += 1
+	}
+
+	i = 0
+	for i < 200 {
+		t.AssertOk(store.Put("small:" + i.ToString(), smallVal.AsSlice()))
+		i += 1
+	}
+	t.AssertOk(store.Put("big:payload", bigVal.AsSlice()))
+	i = 0
+	for i < 50 {
+		t.AssertOk(store.Delete("small:" + i.ToString()))
+		i += 1
+	}
+	t.AssertOk(store.Put("small:199", b"latest-199"))
+	store.Close()
+
+	// Reopen via 64 KiB buffered ScanExisting.
+	let r1 = t.AssertOk(Open(p))
+	t.Equal(t.AssertOk(r1.Count()), 151)
+	let gotBig = t.AssertOk(r1.Get("big:payload"))
+	match gotBig {
+		.Some(b) => {
+			t.Equal(b.Len(), 98_304)
+			t.Equal(b[0], bigVal[0])
+			t.Equal(b[98_303], bigVal[98_303])
+		}
+		.None => t.Fail("big:payload missing after buffered Open")
+	}
+
+	// Compact with sequential 64 KiB read window + 64 KiB write buffer + large record.
+	t.AssertOk(r1.Compact())
+	t.Equal(t.AssertOk(r1.Count()), 151)
+	let dst = List[U8].WithCapacity(1024)
+	t.Assert(t.AssertOk(r1.GetInto("small:199", dst)))
+	t.Equal(String.FromBytes(dst.AsSlice()), "latest-199")
+	t.Assert(t.AssertOk(r1.GetInto("big:payload", dst)))
+	t.Equal(dst.Len(), 98_304)
+	t.Equal(dst[49_152], bigVal[49_152])
+	r1.Close()
+
+	// Reopen post-compaction and verify again.
+	let r2 = t.AssertOk(Open(p))
+	t.Equal(t.AssertOk(r2.Count()), 151)
+	t.Assert(!t.AssertOk(r2.Has("small:0")))
+	t.Assert(t.AssertOk(r2.Has("small:50")))
+	t.Assert(t.AssertOk(r2.GetInto("big:payload", dst)))
+	t.Equal(dst.Len(), 98_304)
+	r2.Close()
+}

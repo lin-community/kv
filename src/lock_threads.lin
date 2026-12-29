@@ -1,25 +1,38 @@
-//! Thread-safe instance lock backed by a 1-slot `Channel[Bool]` semaphore.
+//! Thread-safe instance lock using an atomic fast-path benaphore backed by
+//! `core.atomic.I64` and a 1-slot `Channel[Bool]` wakeup queue.
+//!
+//! Uncontended `Lock()`/`Unlock()` executes a single atomic RMW with zero
+//! channel traffic and zero allocations; contended callers suspend cleanly in
+//! the M:N scheduler without busy-waiting.
 
 @file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
 
+import core.atomic
+
 struct KvLock {
+	// 1 = unlocked, 0 = locked (no waiters), -k = locked with k waiters.
+	count: ^atomic.I64
 	sem: Channel[Bool]
 }
 
 def KvLock {
 	fun New() -> KvLock {
-		let sem = Channel[Bool].New(1)
-		_ = sem.TrySend(true)
-		KvLock{ sem: sem }
+		KvLock{ count: box atomic.I64.New(1); sem: Channel[Bool].New(1) }
 	}
 
 	fun Lock(self) {
+		if self.count.FetchSub(1) > 0 {
+			return
+		}
 		let sem = self.sem
 		_ = <-sem
 	}
 
 	fun Unlock(self) {
+		if self.count.FetchAdd(1) >= 0 {
+			return
+		}
 		let sem = self.sem
-		_ = sem.TrySend(true)
+		_ = sem <- true
 	}
 }

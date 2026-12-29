@@ -4,7 +4,7 @@
 
 纯 Lin、零依赖的嵌入式单文件持久化键值存储（[Lin](https://github.com/linlang-dev/lin) 语言）。
 
-采用 Bitcask 风格的追加式数据日志 + 预写日志崩溃恢复 + 内存哈希索引 + 在线压缩 + CRC32C 校验。零 FFI、零第三方依赖、零 `unsafe`，保持纯 Lin 包边界。需要支持文件系统的目标（`@file:When(BuildTarget.HAS_FS)`）和 Lin `>=0.22.0`。
+采用 Bitcask 风格的追加式数据日志 + 预写日志崩溃恢复 + 内存哈希索引 + 在线压缩 + CRC32C 校验。零 FFI、零第三方依赖，保持纯 Lin 包边界。需要支持文件系统的目标（`@file:When(BuildTarget.HAS_FS)`）和 Lin `>=0.22.0-rc.1`。
 
 ## 特性
 
@@ -15,15 +15,10 @@
   - `flags` 第 0 位表示 tombstone（删除标记）；保留位非零按损坏拒绝。
 - **硬件加速 CRC32C（含标量回退）**：在 `core.cpu.Has(.Sse42)`（x86_64）或 `core.cpu.Has(.Crc32)`（ARM64）可用时调用 `core.cpu.Crc32cSlice`，否则回退到静态 `.rodata` `Slice[U32]` slicing-by-4 查表 + 尾部逐字节；内置 RFC 3720 / iSCSI 标准向量（`CRC32C("123456789") == 0xE3069283`、32 个 0x00、32 个 0xFF、升序/降序 0..31、增量分片等价）。无第三方依赖、无 FFI、无手写 `unsafe`。
 - **内存哈希索引**：`Map[String, RecordPos { offset, size }]`，其中 `offset` 为 value 字节起始位置，`size` 为 value 字节长度。`Get` 仅执行一次 `Seek` + 一次顺序 `Read`（超过运行时 64 KiB 单次读取上限时才分块）并返回值字节；`GetInto(key, dst)` 可直接读入调用方提供的缓冲区。
-- **CRUD 与扫描语义**：`Put` / `PutString` 通过零分配 `EncodeRecordInto` 与复用 `writeBuf` 追加新记录实现覆盖（重复 key 以最新记录为准）；`Delete` 追加 tombstone（删除不存在的 key 幂等）；`Get` 返回 `?List[U8]`；`Has`、`Count`、`Keys`、`KeysWithPrefix` 与 `ScanRange`（有序）为加锁快照。
-- **在线压缩**：`Compact()` 将存活记录流式写入 `<path>.compact.tmp`，追加 15 字节空 key tombstone 尾哨兵，调用 `Sync`，关闭临时文件与旧句柄，原子 `Rename` 替换原文件后重新打开并切换索引。清除被覆盖记录与 tombstone。
-- **崩溃恢复**：
-  - 从偏移 0 扫描日志并校验 magic/flags/长度上限/CRC32C，重建索引。
-  - 文件尾出现半写头部或半写 body 时视为撕裂尾部：恢复流程把有效前缀 `[0..validEnd)` 复制到 `<path>.trunc.tmp`，`Sync` 后原子 `Rename` 覆盖原日志，安全截断到上一条完整记录。
-  - 完整记录出现坏 magic/CRC/flags 或非法结构时返回 `KvErrorKind.Corrupt`，不修改文件。
-  - 压缩文件以尾哨兵结束，因此即使截掉压缩文件尾部若干字节，仍能恢复全部存活键。
-  - 只读打开遇到撕裂尾部仅在内存中恢复有效前缀，不修改磁盘文件。
-- **并发安全**：实例级 `Channel[Bool]` 信号量串行化所有操作；8 协程并发混合 Put/Get/Delete 通过 `lin test --no-cache --race`。
+- **合并批量写入与 CRUD 语义**：`Put` / `PutString` 通过 `EncodeRecordInto` 复用 `writeBuf`；`PutBatch` / `PutStringBatch` / `DeleteBatch` 先全量 fail-closed 校验所有条目，再经由 `EncodeRecordAppendInto` 合并编码为单次 `write(2)` 系统调用写入；`Delete` 追加 tombstone（幂等）；`Get` 返回 `?List[U8]`；`GetInto(key, dst)` 直接读入调用方缓冲区（`0 B/op`、`0 allocs/op`）。
+- **零分配前缀与区间扫描**：`KeysWithPrefixInto`、`ScanPrefixInto(prefix: Slice[U8], dst)`、`ScanRangeInto`、`ScanRangeBytesInto` 与 `ForEachPrefix` 直接遍历哈希索引（无中间 `Keys()` 列表分配），并原地排序写入调用方复用缓冲区（扩容稳定后 `0 B/op`、`0 allocs/op`）。
+- **顺序缓冲在线压缩与崩溃恢复**：`Open` 使用 64 KiB 流式读缓冲 + 单趟 `VerifyRecordSliceCrc` 扫描恢复；`Compact()` 将存活记录按源偏移升序排列，通过 64 KiB 顺序读窗口与 64 KiB 合并写缓冲重写至临时文件、追加 15 字节尾哨兵、`Sync` 后原子 `Rename` 替换。
+- **低竞争并发**：实例级原子快路径 benaphore（`core.atomic.I64` + `Channel[Bool]` 慢路径）消除无竞争路径上的通道开销，`IsClosed()` 为无锁原子读取（`~3 ns`）；8 协程并发混合 Put/PutBatch/GetInto/DeleteBatch/ScanPrefixInto/ForEachPrefix/Compact 通过 `lin test --no-cache --race`。
 - **显式生命周期**：`Sync()` 通过 `std.fs.File.Sync` 刷新/同步；`Close()` 显式且幂等。关闭后操作返回 `.Closed`；只读实例上的写操作返回 `.ReadOnly`。
 - **结构化错误**：`KvError { kind: KvErrorKind; message: String }`，`ToString()` 始终以 `"kv: "` 开头。
 - **安全上限**：默认 `maxKeyBytes = 4096`（4 KiB）、`maxValueBytes = 16_777_216`（16 MiB），在分配/拷贝之前校验；拒绝空 key，允许空 value。
@@ -32,10 +27,10 @@
 
 ```toml
 [dependencies]
-"lin-community/kv" = "0.2.3"
+"lin-community/kv" = "0.2.5"
 ```
 
-要求 Lin `>=0.22.0`。
+要求 Lin `>=0.22.0-rc.1`。
 
 ```bash
 lin fetch .
@@ -108,17 +103,25 @@ pub fun Main() -> I64 {
 | API | 说明 |
 | :--- | :--- |
 | `Path() -> String` | 底层文件路径。 |
-| `IsClosed() -> Bool` | 是否已调用 `Close`。 |
+| `IsClosed() -> Bool` | 无锁原子检查是否已调用 `Close`。 |
 | `Put(key: String, value: Slice[U8]) -> Unit ! KvError` | 追加原始 value 字节的存活记录。 |
 | `PutString(key: String, value: String) -> Unit ! KvError` | 追加 UTF-8 字符串字节的存活记录。 |
-| `GetInto(key: String, dst: List[U8]) -> Bool ! KvError` | 将最新 value 字节直接读入 `dst`，不存在返回 `false`。 |
+| `PutBatch(entries: Slice[KvEntry]) -> Unit ! KvError` | 全量预校验、单次合并写盘的批量 Put。 |
+| `PutStringBatch(entries: Slice[KvStringEntry]) -> Unit ! KvError` | 全量预校验、单次合并写盘的批量字符串 Put。 |
+| `DeleteBatch(keys: Slice[String]) -> Unit ! KvError` | 全量预校验、单次合并写盘的批量删除。 |
+| `GetInto(key: String, dst: List[U8]) -> Bool ! KvError` | 将最新 value 字节直接读入 `dst`（零分配），不存在返回 `false`。 |
 | `Get(key: String) -> ?List[U8] ! KvError` | 返回最新 value 字节，不存在返回 `.None`。 |
 | `Has(key: String) -> Bool ! KvError` | 是否存在存活 value。 |
 | `Delete(key: String) -> Unit ! KvError` | 追加 tombstone；key 不存在时幂等。 |
 | `Count() -> I64 ! KvError` | 当前存活 key 数量。 |
 | `Keys() -> List[String] ! KvError` | 存活 key 快照列表（顺序未定义）。 |
 | `KeysWithPrefix(prefix: String) -> List[String] ! KvError` | 按字典序返回匹配 `prefix` 的存活 key 快照。 |
+| `KeysWithPrefixInto(prefix: String, dst: List[String]) -> Unit ! KvError` | 零分配写入匹配 `prefix` 的有序存活 key 至 `dst`。 |
+| `ScanPrefixInto(prefix: Slice[U8], dst: List[String]) -> Unit ! KvError` | 零分配按字节切片前缀扫描并有序写入 `dst`。 |
 | `ScanRange(startKey: String, endKey: String) -> List[String] ! KvError` | 按字典序返回区间 `[startKey, endKey)` 内的存活 key 快照。 |
+| `ScanRangeInto(startKey: String, endKey: String, dst: List[String]) -> Unit ! KvError` | 零分配有序区间扫描写入 `dst`。 |
+| `ScanRangeBytesInto(startKey: Slice[U8], endKey: Slice[U8], dst: List[String]) -> Unit ! KvError` | 零分配字节切片区间扫描写入 `dst`。 |
+| `ForEachPrefix(prefix: Slice[U8], valBuf: List[U8], visit: (String, Slice[U8]) -> Bool) -> Unit ! KvError` | 按序遍历匹配前缀的键值，复用 `valBuf`（零 value 分配）。 |
 | `Sync() -> Unit ! KvError` | 刷新/同步文件（只读模式为空操作）。 |
 | `Compact() -> Unit ! KvError` | 重写存活记录到临时文件并原子 rename。 |
 | `Close() -> Unit` | 关闭句柄；幂等。 |
@@ -147,20 +150,25 @@ pub fun Main() -> I64 {
 | 头部长度字段 | `U32` | 在分配/拷贝 body 之前按配置上限校验。 |
 | 记录 magic/flags | `"KV"`、仅 bit 0 | 未知 magic/保留 flags => `.Corrupt`。 |
 
-## 性能基线
+## 性能基准
 
-历史基线测于 Lin `0.21.0`，`aarch64-macos`，`lin bench . --samples 5 --time 200ms`（早于 `0.2.3` 的 `EncodeRecordInto`/`writeBuf` 复用、`GetInto` 及减法形式 CRC32C 边界优化）。下表为包内基准套件实测中位数与分配次数（共享主机负载会影响中位数；所有基准均通过 `b.Keep` 消费返回值）。
+测于 Apple M6（`aarch64-macos`）、Lin `0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`（多记录 `0.2.4` vs `0.2.5` 对比使用 `--opt speed` 独立基准测得）：
 
-| 基准 | 中位数 | 吞吐 | B/op | allocs/op | 参考目标 |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| `BenchPut1KB`（追加 Put，无 fsync） | 8.7 µs | 112.1 MB/s | 1.3 KB | 2 | `< 15 µs` |
-| `BenchGet1KB` | 3.6 µs | 268.0 MB/s | 1.0 KB | 2 | `< 10 µs` |
-| `BenchPutSmall64B` | 3.5 µs | 17.5 MB/s | 144 B | 2 | 小载荷热路径 |
-| `BenchGetSmall64B` | 4.2 µs | 14.7 MB/s | 112 B | 2 | 小载荷热路径 |
-| `BenchGetMissing` | 357.4 ns | - | 0 B | 0 | 负查询热路径 |
-| `BenchCrc32c1KB` | 2.1 µs | 475.9 MB/s | 0 B | 0 | 硬件加速 CRC32C 核 |
+| 基准 | `0.2.4` 基线 | `0.2.5` 优化后 | 提速 | 吞吐 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchGetMissing`（负查询 + 锁） | 127.5 ns | **58.1 ns** | **2.19×** | - | 0 B | 0 |
+| `BenchIsClosed`（无锁原子读） | ~90 ns | **3.0 ns** | **~30×** | - | 0 B | 0 |
+| `BenchGetInto1KB`（零分配读） | 985 ns | **770.6 ns** | **1.28×** | **1.24 GB/s** | 0 B | 0 |
+| `BenchGet1KB` | 1.1 µs | **1.0 µs** | 1.10× | 956.9 MB/s | 1.0 KB | 2 |
+| `BenchPutSmall64B` | 567.8 ns | **500.2 ns** | 1.14× | 122.0 MB/s | 0 B | 0 |
+| `BenchGetSmall64B` | 1.1 µs | **964.0 ns** | 1.14× | 63.3 MB/s | 112 B | 2 |
+| `BenchPutBatch64x256B` 对比 `64× Put(256B)` | 93.6 µs | **26.3 µs** | **3.56×** | **594.0 MB/s** | 0 B | 0 |
+| `BenchScanPrefixInto100of1000` 对比 `KeysWithPrefix` | 46.5 µs | **30.8 µs** | **1.51×** | - | 0 B | 0 |
+| `BenchOpenRecovery2000`（64 KiB 缓冲恢复） | 1320.7 µs | **716.3 µs** | **1.84×** | - | 231.3 KB | 2039 |
+| `Compact`（2000 条 → 1000 存活，`--opt speed`） | 2019.5 µs | **818.6 µs** | **2.47×** | - | - | - |
+| `BenchCrc32c1KB`（`core.cpu.Crc32cSlice`） | 108.4 ns | **106.0 ns** | 1.02× | **8.99 GB/s** | 0 B | 0 |
 
-说明：在 Lin `0.21.0` 下启用由 `core.cpu.Has` 保护的 `core.cpu.Crc32cSlice` 后，`BenchPut1KB`（`8.7 µs`）与 `BenchGet1KB`（`3.6 µs`）均低于参考目标，且保持零 `unsafe`。在不支持 SSE4.2 / ARM64 CRC32 的目标上会自动回退到纯安全 slicing-by-4 标量表。
+说明：硬件加速 `core.cpu.Crc32cSlice` 由 `core.cpu.Has(.Sse42)` / `core.cpu.Has(.Crc32)` 保护，在其他目标上自动回退至静态 `.rodata` slicing-by-4 标量表。
 
 ## 已知限制
 

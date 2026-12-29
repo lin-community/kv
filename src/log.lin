@@ -69,23 +69,24 @@ pub fun AppendU32LE(out: List[U8], value: U32) {
 	out.Push(((value >> 24) & 0xFFu32) as U8)
 }
 
-/// Encodes one complete log record directly into caller buffer `out` (appends after clearing `out`,
-/// achieving `0 B/op`, `0 allocs/op` once `out` has sufficient capacity).
-pub fun EncodeRecordInto(out: List[U8], flags: U8, key: Slice[U8], value: Slice[U8]) {
+/// Appends one complete log record directly onto `out` without clearing existing bytes.
+/// Achieves `0 B/op`, `0 allocs/op` once `out` has sufficient capacity.
+pub fun EncodeRecordAppendInto(out: List[U8], flags: U8, key: Slice[U8], value: Slice[U8]) {
 	let keyLen = key.Len()
 	let valLen = value.Len()
 	let total = RecordSize(keyLen, valLen)
-	out.Clear()
+	let start = out.Len()
 	out.Reserve(total)
 	let k32 = keyLen as U32
 	let v32 = valLen as U32
 	// Write 15-byte header in a single fixed pass, then bulk-append key and value.
 	fixed (out) {
-		// SAFETY: `out.Clear()` + `out.Reserve(total)` guarantees capacity >= `total >= HEADER_SIZE (15)`;
-		// `SetLen(HEADER_SIZE)` exposes bytes `0..15` which are all initialized immediately below.
+		// SAFETY: `out.Reserve(total)` guarantees at least `total >= HEADER_SIZE (15)` additional
+		// bytes of capacity beyond `start`; `SetLen(start + HEADER_SIZE)` exposes `start..start+15`
+		// which are all initialized immediately below.
 		unsafe {
-			out.SetLen(HEADER_SIZE)
-			let p = out.AsPtr()
+			out.SetLen(start + HEADER_SIZE)
+			let p = out.AsPtr() + start
 			p[0] = MAGIC_0
 			p[1] = MAGIC_1
 			p[2] = 0u8
@@ -110,17 +111,24 @@ pub fun EncodeRecordInto(out: List[U8], flags: U8, key: Slice[U8], value: Slice[
 		out.AppendSlice(value)
 	}
 	let encoded = out.AsSlice()
-	let crc = Crc32c(encoded[6..encoded.Len()])
+	let crc = Crc32c(encoded[start + 6..start + total])
 	fixed (out) {
-		// SAFETY: `out.Len() == total >= 15`; indices `2..6` are strictly in-bounds.
+		// SAFETY: `out.Len() == start + total >= start + 15`; indices `start+2..start+6` are in-bounds.
 		unsafe {
-			let p = out.AsPtr()
+			let p = out.AsPtr() + start
 			p[2] = (crc & 0xFFu32) as U8
 			p[3] = ((crc >> 8) & 0xFFu32) as U8
 			p[4] = ((crc >> 16) & 0xFFu32) as U8
 			p[5] = ((crc >> 24) & 0xFFu32) as U8
 		}
 	}
+}
+
+/// Encodes one complete log record directly into caller buffer `out` (appends after clearing `out`,
+/// achieving `0 B/op`, `0 allocs/op` once `out` has sufficient capacity).
+pub fun EncodeRecordInto(out: List[U8], flags: U8, key: Slice[U8], value: Slice[U8]) {
+	out.Clear()
+	EncodeRecordAppendInto(out, flags, key, value)
 }
 
 /// Encodes one complete log record with a CRC32C checksum over `[flags..value]`.
@@ -176,4 +184,56 @@ pub fun VerifyRecordCrc(header: Slice[U8], body: Slice[U8], expected: U32) -> Bo
 	let partial = Crc32cUpdate(0u32, meta)
 	let actual = Crc32cUpdate(partial, body)
 	actual == expected
+}
+
+/// Recomputes the record CRC32C over a contiguous encoded record slice `record[6..]` in a single pass.
+pub fun VerifyRecordSliceCrc(record: Slice[U8], expected: U32) -> Bool {
+	if record.Len() < HEADER_SIZE {
+		return false
+	}
+	Crc32c(record[6..record.Len()]) == expected
+}
+
+/// Zero-alloc prefix check on raw byte slices.
+@NoGC
+fun HasPrefixBytes(data: Slice[U8], prefix: Slice[U8]) -> Bool {
+	let pLen = prefix.Len()
+	if pLen == 0 {
+		return true
+	}
+	if data.Len() < pLen {
+		return false
+	}
+	var i: I64 = 0
+	for i < pLen {
+		if data[i] != prefix[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Zero-alloc unsigned lexicographic comparison on raw byte slices (`< 0`, `0`, `> 0`).
+@NoGC
+fun CompareBytes(a: Slice[U8], b: Slice[U8]) -> I64 {
+	let aLen = a.Len()
+	let bLen = b.Len()
+	let minLen = if aLen < bLen { aLen } else { bLen }
+	var i: I64 = 0
+	for i < minLen {
+		let av = a[i]
+		let bv = b[i]
+		if av != bv {
+			return if av < bv { -1 } else { 1 }
+		}
+		i += 1
+	}
+	if aLen < bLen {
+		return -1
+	}
+	if aLen > bLen {
+		return 1
+	}
+	0
 }

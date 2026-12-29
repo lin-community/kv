@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Pure-Lin, zero-dependency embedded single-file persistent key-value store for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
-Bitcask-style append-only data log + write-ahead log recovery + in-memory hash index + online compaction + CRC32C checksums. Zero FFI, zero external dependencies, zero `unsafe`, and pure Lin package boundary. Requires a filesystem-capable target (`@file:When(BuildTarget.HAS_FS)`) and Lin `>=0.22.0`.
+Bitcask-style append-only data log + write-ahead log recovery + in-memory hash index + online compaction + CRC32C checksums. Zero FFI, zero external dependencies, pure-Lin package boundary. Requires a filesystem-capable target (`@file:When(BuildTarget.HAS_FS)`) and Lin `>=0.22.0-rc.1`.
 
 ## Features
 
@@ -15,15 +15,10 @@ Bitcask-style append-only data log + write-ahead log recovery + in-memory hash i
   - `flags` bit 0 = tombstone; reserved bits are rejected as corruption.
 - **Hardware-accelerated CRC32C with scalar fallback**: uses `core.cpu.Crc32cSlice` gated by `core.cpu.Has(.Sse42)` (x86_64) / `core.cpu.Has(.Crc32)` (ARM64), falling back to static `.rodata` `Slice[U32]` slicing-by-4 tables plus byte tail; verified against RFC 3720 / iSCSI vectors (`CRC32C("123456789") == 0xE3069283`, 32×0x00, 32×0xFF, ascending/descending 0..31, incremental split). No third-party dependency, no FFI, no hand-written `unsafe`.
 - **In-memory hash index**: `Map[String, RecordPos { offset, size }]`, where `offset` is the value byte position and `size` is the value byte length. `Get` does one `Seek` plus one sequential `Read` (chunked only above the runtime's 64 KiB single-read cap) and returns the value bytes. `GetInto(key, dst)` reads directly into a caller-supplied buffer.
-- **CRUD & scan semantics**: `Put` / `PutString` overwrite by appending a newer record (duplicate keys resolve to the latest record) using zero-alloc `EncodeRecordInto` and reusable `writeBuf`; `Delete` appends a tombstone (idempotent for absent keys); `Get` returns `?List[U8]`; `Has`, `Count`, `Keys`, `KeysWithPrefix`, and `ScanRange` (sorted) are lock-protected snapshots.
-- **Online compaction**: `Compact()` streams live records to `<path>.compact.tmp`, appends a 15-byte empty-key tombstone trailer sentinel, calls `Sync`, closes the temp file, closes the old handle, atomically `Rename`s temp over the original, reopens, and swaps the in-memory index. Removes overwritten records and tombstones.
-- **Crash recovery**:
-  - Rebuilds the index by scanning from offset 0 and verifying magic/flags/length limits/CRC32C.
-  - A truncated header or truncated body at EOF is a half-written tail: recovery rewrites the valid prefix to `<path>.trunc.tmp`, syncs, atomically renames it over the log, and truncates to the last complete record.
-  - A complete record with bad magic/CRC/flags or invalid structure is reported as `KvErrorKind.Corrupt`; the file is left untouched.
-  - The compaction trailer sentinel means truncating the compacted file's tail still recovers all live keys.
-  - Read-only opens recover the valid prefix in memory without modifying the file.
-- **Concurrency**: per-instance `Channel[Bool]` semaphore serializes operations across coroutines; `lin test --no-cache --race` passes with 8 concurrent workers mixing Put/Get/Delete.
+- **Coalesced batch writes & CRUD semantics**: `Put` / `PutString` reuse `writeBuf` via `EncodeRecordInto`; `PutBatch` / `PutStringBatch` / `DeleteBatch` validate every entry fail-closed before encoding all records with `EncodeRecordAppendInto` into a single coalesced `write(2)` syscall under one lock; `Delete` appends a tombstone (idempotent for absent keys); `Get` returns `?List[U8]`; `GetInto(key, dst)` reads directly into a caller-supplied buffer (`0 B/op`, `0 allocs/op`).
+- **Zero-alloc prefix & range scans**: `KeysWithPrefixInto`, `ScanPrefixInto(prefix: Slice[U8], dst)`, `ScanRangeInto`, `ScanRangeBytesInto`, and `ForEachPrefix` iterate the hash index directly without intermediate `Keys()` allocations and sort into caller-reused buffers (`0 B/op`, `0 allocs/op` once sized).
+- **Sequential-buffered online compaction & crash recovery**: `Open` scans the WAL through a 64 KiB streaming read buffer with single-pass `VerifyRecordSliceCrc`; `Compact()` sorts live entries by source offset ascending, serves reads from a 64 KiB sequential read window, coalesces encoded records into a 64 KiB write buffer, appends the 15-byte tombstone trailer sentinel, calls `Sync`, and atomically renames over the original file.
+- **Low-contention concurrency**: per-instance atomic fast-path benaphore (`core.atomic.I64` + `Channel[Bool]` slow-path) eliminates channel traffic on uncontended operations, while `IsClosed()` is a lock-free atomic load (`~3 ns`); `lin test --no-cache --race` passes with 8 concurrent workers mixing Put/PutBatch/GetInto/DeleteBatch/ScanPrefixInto/ForEachPrefix/Compact.
 - **Explicit lifecycle**: `Sync()` flushes/synchronizes via `std.fs.File.Sync`; `Close()` is explicit and idempotent. Operations after close return `.Closed`; mutations on a read-only instance return `.ReadOnly`.
 - **Structured errors**: `KvError { kind: KvErrorKind; message: String }` with `ToString()` always prefixed by `"kv: "`.
 - **Limits**: default `maxKeyBytes = 4096` (4 KiB) and `maxValueBytes = 16_777_216` (16 MiB), validated before allocation/copy; empty keys are rejected, empty values are supported.
@@ -32,10 +27,10 @@ Bitcask-style append-only data log + write-ahead log recovery + in-memory hash i
 
 ```toml
 [dependencies]
-"lin-community/kv" = "0.2.3"
+"lin-community/kv" = "0.2.5"
 ```
 
-Requires Lin `>=0.22.0`.
+Requires Lin `>=0.22.0-rc.1`.
 
 ```bash
 lin fetch .
@@ -108,17 +103,25 @@ pub fun Main() -> I64 {
 | API | Description |
 | :--- | :--- |
 | `Path() -> String` | Backing file path. |
-| `IsClosed() -> Bool` | Whether `Close` has been called. |
+| `IsClosed() -> Bool` | Lock-free atomic check of whether `Close` has been called. |
 | `Put(key: String, value: Slice[U8]) -> Unit ! KvError` | Append live record for raw value bytes. |
 | `PutString(key: String, value: String) -> Unit ! KvError` | Append live record for UTF-8 string bytes. |
-| `GetInto(key: String, dst: List[U8]) -> Bool ! KvError` | Read latest value bytes into `dst`; returns `false` when absent. |
+| `PutBatch(entries: Slice[KvEntry]) -> Unit ! KvError` | Fail-closed coalesced batch write in a single log write. |
+| `PutStringBatch(entries: Slice[KvStringEntry]) -> Unit ! KvError` | Fail-closed coalesced UTF-8 string batch write. |
+| `DeleteBatch(keys: Slice[String]) -> Unit ! KvError` | Fail-closed coalesced tombstone batch write. |
+| `GetInto(key: String, dst: List[U8]) -> Bool ! KvError` | Read latest value bytes into `dst` (`0 allocs` once sized); returns `false` when absent. |
 | `Get(key: String) -> ?List[U8] ! KvError` | Latest value bytes, or `.None` when absent. |
 | `Has(key: String) -> Bool ! KvError` | Whether key has a live value. |
 | `Delete(key: String) -> Unit ! KvError` | Append tombstone; idempotent for absent keys. |
 | `Count() -> I64 ! KvError` | Number of live keys. |
 | `Keys() -> List[String] ! KvError` | Snapshot list of live keys (order unspecified). |
 | `KeysWithPrefix(prefix: String) -> List[String] ! KvError` | Sorted snapshot of live keys matching `prefix`. |
+| `KeysWithPrefixInto(prefix: String, dst: List[String]) -> Unit ! KvError` | Zero-alloc sorted prefix scan into caller-reused `dst`. |
+| `ScanPrefixInto(prefix: Slice[U8], dst: List[String]) -> Unit ! KvError` | Zero-alloc sorted raw-byte prefix scan into caller-reused `dst`. |
 | `ScanRange(startKey: String, endKey: String) -> List[String] ! KvError` | Sorted snapshot of live keys in `[startKey, endKey)`. |
+| `ScanRangeInto(startKey: String, endKey: String, dst: List[String]) -> Unit ! KvError` | Zero-alloc sorted range scan into caller-reused `dst`. |
+| `ScanRangeBytesInto(startKey: Slice[U8], endKey: Slice[U8], dst: List[String]) -> Unit ! KvError` | Zero-alloc sorted byte-slice range scan into caller-reused `dst`. |
+| `ForEachPrefix(prefix: Slice[U8], valBuf: List[U8], visit: (String, Slice[U8]) -> Bool) -> Unit ! KvError` | Sorted prefix iteration reusing `valBuf` (zero value allocs per entry). |
 | `Sync() -> Unit ! KvError` | Flush/sync file (no-op on read-only). |
 | `Compact() -> Unit ! KvError` | Rewrite live records to temp file + atomic rename. |
 | `Close() -> Unit` | Close handle; idempotent. |
@@ -147,20 +150,25 @@ On `Open`/`OpenWith`, the store scans the log from offset 0 and rebuilds the ind
 | Header length fields | `U32` | Validated against configured limits before any body allocation/copy. |
 | Record magic/flags | `"KV"`, bit 0 only | Unknown magic/reserved flags => `.Corrupt`. |
 
-## Performance Baselines
+## Performance Benchmarks
 
-Historical baseline measured on Lin `0.21.0`, `aarch64-macos`, `lin bench . --samples 5 --time 200ms` (prior to `0.2.3` `EncodeRecordInto`/`writeBuf` reuse, `GetInto`, and subtraction-form CRC32C bounds). Numbers below are real measured medians and allocation counts from the package benchmark suite (machine load may shift medians; all benches consume results through `b.Keep`).
+Measured on Apple M6 (`aarch64-macos`), Lin `0.22.0-rc.1`, `lin bench . --samples 5 --time 200ms` (and `--opt speed` harness for multi-record before/after comparisons between `0.2.4` and `0.2.5`):
 
-| Benchmark | Median | Throughput | B/op | allocs/op | Reference target |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| `BenchPut1KB` (append-only Put, no fsync) | 8.7 µs | 112.1 MB/s | 1.3 KB | 2 | `< 15 µs` |
-| `BenchGet1KB` | 3.6 µs | 268.0 MB/s | 1.0 KB | 2 | `< 10 µs` |
-| `BenchPutSmall64B` | 3.5 µs | 17.5 MB/s | 144 B | 2 | representative hot path |
-| `BenchGetSmall64B` | 4.2 µs | 14.7 MB/s | 112 B | 2 | representative hot path |
-| `BenchGetMissing` | 357.4 ns | - | 0 B | 0 | representative negative lookup |
-| `BenchCrc32c1KB` | 2.1 µs | 475.9 MB/s | 0 B | 0 | hardware-accelerated CRC32C kernel |
+| Benchmark | `0.2.4` Baseline | `0.2.5` After | Speedup | Throughput | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchGetMissing` (negative lookup + lock) | 127.5 ns | **58.1 ns** | **2.19×** | - | 0 B | 0 |
+| `BenchIsClosed` (lock-free atomic) | ~90 ns | **3.0 ns** | **~30×** | - | 0 B | 0 |
+| `BenchGetInto1KB` (zero-alloc read) | 985 ns | **770.6 ns** | **1.28×** | **1.24 GB/s** | 0 B | 0 |
+| `BenchGet1KB` | 1.1 µs | **1.0 µs** | 1.10× | 956.9 MB/s | 1.0 KB | 2 |
+| `BenchPutSmall64B` | 567.8 ns | **500.2 ns** | 1.14× | 122.0 MB/s | 0 B | 0 |
+| `BenchGetSmall64B` | 1.1 µs | **964.0 ns** | 1.14× | 63.3 MB/s | 112 B | 2 |
+| `BenchPutBatch64x256B` vs `64× Put(256B)` | 93.6 µs | **26.3 µs** | **3.56×** | **594.0 MB/s** | 0 B | 0 |
+| `BenchScanPrefixInto100of1000` vs `KeysWithPrefix` | 46.5 µs | **30.8 µs** | **1.51×** | - | 0 B | 0 |
+| `BenchOpenRecovery2000` (64 KiB buffered scan) | 1320.7 µs | **716.3 µs** | **1.84×** | - | 231.3 KB | 2039 |
+| `Compact` (2000 recs → 1000 live, `--opt speed`) | 2019.5 µs | **818.6 µs** | **2.47×** | - | - | - |
+| `BenchCrc32c1KB` (`core.cpu.Crc32cSlice`) | 108.4 ns | **106.0 ns** | 1.02× | **8.99 GB/s** | 0 B | 0 |
 
-Note: with Lin `0.21.0` and `core.cpu.Crc32cSlice` gated by `core.cpu.Has`, both `BenchPut1KB` (`8.7 µs`) and `BenchGet1KB` (`3.6 µs`) are below their reference targets while keeping zero `unsafe`. On targets without SSE4.2 / ARM64 CRC32, `kv` falls back to its pure slicing-by-4 scalar tables.
+Note: hardware CRC32C (`core.cpu.Crc32cSlice`) is gated by `core.cpu.Has(.Sse42)` / `core.cpu.Has(.Crc32)`, falling back automatically to static `.rodata` slicing-by-4 scalar tables on other targets.
 
 ## Known Limitations
 

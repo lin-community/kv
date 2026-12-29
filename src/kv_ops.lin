@@ -3,6 +3,231 @@
 import std.fs
 import std.io
 
+const COMPACT_BUF_SIZE: I64 = 65536
+const MAX_RETAINED_WRITE_BUF: I64 = 65536
+
+fun PutBatchLocked(st: ^KvState, entries: Slice[KvEntry]) -> Unit ! KvError {
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
+	if (*st).readOnly {
+		return .Err(KvError.New(.ReadOnly, "store was opened read-only"))
+	}
+	let n = entries.Len()
+	if n == 0 {
+		return .Ok(.())
+	}
+	let maxKeyBytes = (*st).maxKeyBytes
+	let maxValueBytes = (*st).maxValueBytes
+	var totalBytes: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let entry = entries[i]
+		let kb = entry.key.Bytes()
+		try ValidateKeyBytes(kb, maxKeyBytes)
+		try ValidateValueBytes(entry.value, maxValueBytes)
+		totalBytes += RecordSize(kb.Len(), entry.value.Len())
+		i += 1
+	}
+	let rec = (*st).writeBuf
+	rec.Clear()
+	rec.Reserve(totalBytes)
+	i = 0
+	for i < n {
+		let entry = entries[i]
+		EncodeRecordAppendInto(rec, 0u8, entry.key.Bytes(), entry.value)
+		i += 1
+	}
+	let offset = (*st).endOffset
+	var f = (*st).file
+	if (*st).filePos != offset || (*st).lastWasRead {
+		match SeekFile(var f, offset) {
+			.Ok(_) => {
+				(*st).filePos = offset
+				(*st).lastWasRead = false
+			}
+			.Err(e) => {
+				(*st).filePos = -1
+				(*st).lastWasRead = false
+				return .Err(e)
+			}
+		}
+	}
+	match WriteAllFile(var f, rec.AsSlice()) {
+		.Ok(_) => .()
+		.Err(e) => {
+			(*st).filePos = -1
+			(*st).lastWasRead = false
+			return .Err(e)
+		}
+	}
+	let recLen = rec.Len()
+	if recLen > MAX_RETAINED_WRITE_BUF {
+		(*st).writeBuf = List[U8].WithCapacity(4096)
+	}
+	(*st).filePos = offset + recLen
+	(*st).endOffset = offset + recLen
+	(*st).lastWasRead = false
+	let idx = (*st).index
+	var curOff = offset
+	i = 0
+	for i < n {
+		let entry = entries[i]
+		let kLen = entry.key.Bytes().Len()
+		let vLen = entry.value.Len()
+		let valueOffset = curOff + HEADER_SIZE + kLen
+		idx.Set(entry.key, RecordPos{ offset: valueOffset; size: vLen })
+		curOff += RecordSize(kLen, vLen)
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun PutStringBatchLocked(st: ^KvState, entries: Slice[KvStringEntry]) -> Unit ! KvError {
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
+	if (*st).readOnly {
+		return .Err(KvError.New(.ReadOnly, "store was opened read-only"))
+	}
+	let n = entries.Len()
+	if n == 0 {
+		return .Ok(.())
+	}
+	let maxKeyBytes = (*st).maxKeyBytes
+	let maxValueBytes = (*st).maxValueBytes
+	var totalBytes: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let entry = entries[i]
+		let kb = entry.key.Bytes()
+		let vb = entry.value.Bytes()
+		try ValidateKeyBytes(kb, maxKeyBytes)
+		try ValidateValueBytes(vb, maxValueBytes)
+		totalBytes += RecordSize(kb.Len(), vb.Len())
+		i += 1
+	}
+	let rec = (*st).writeBuf
+	rec.Clear()
+	rec.Reserve(totalBytes)
+	i = 0
+	for i < n {
+		let entry = entries[i]
+		EncodeRecordAppendInto(rec, 0u8, entry.key.Bytes(), entry.value.Bytes())
+		i += 1
+	}
+	let offset = (*st).endOffset
+	var f = (*st).file
+	if (*st).filePos != offset || (*st).lastWasRead {
+		match SeekFile(var f, offset) {
+			.Ok(_) => {
+				(*st).filePos = offset
+				(*st).lastWasRead = false
+			}
+			.Err(e) => {
+				(*st).filePos = -1
+				(*st).lastWasRead = false
+				return .Err(e)
+			}
+		}
+	}
+	match WriteAllFile(var f, rec.AsSlice()) {
+		.Ok(_) => .()
+		.Err(e) => {
+			(*st).filePos = -1
+			(*st).lastWasRead = false
+			return .Err(e)
+		}
+	}
+	let recLen = rec.Len()
+	if recLen > MAX_RETAINED_WRITE_BUF {
+		(*st).writeBuf = List[U8].WithCapacity(4096)
+	}
+	(*st).filePos = offset + recLen
+	(*st).endOffset = offset + recLen
+	(*st).lastWasRead = false
+	let idx = (*st).index
+	var curOff = offset
+	i = 0
+	for i < n {
+		let entry = entries[i]
+		let kLen = entry.key.Bytes().Len()
+		let vLen = entry.value.Bytes().Len()
+		let valueOffset = curOff + HEADER_SIZE + kLen
+		idx.Set(entry.key, RecordPos{ offset: valueOffset; size: vLen })
+		curOff += RecordSize(kLen, vLen)
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun DeleteBatchLocked(st: ^KvState, keys: Slice[String]) -> Unit ! KvError {
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
+	if (*st).readOnly {
+		return .Err(KvError.New(.ReadOnly, "store was opened read-only"))
+	}
+	let n = keys.Len()
+	if n == 0 {
+		return .Ok(.())
+	}
+	let maxKeyBytes = (*st).maxKeyBytes
+	var totalBytes: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let kb = keys[i].Bytes()
+		try ValidateKeyBytes(kb, maxKeyBytes)
+		totalBytes += RecordSize(kb.Len(), 0)
+		i += 1
+	}
+	let rec = (*st).writeBuf
+	rec.Clear()
+	rec.Reserve(totalBytes)
+	i = 0
+	for i < n {
+		EncodeRecordAppendInto(rec, FLAG_TOMBSTONE, keys[i].Bytes(), b"")
+		i += 1
+	}
+	let offset = (*st).endOffset
+	var f = (*st).file
+	if (*st).filePos != offset || (*st).lastWasRead {
+		match SeekFile(var f, offset) {
+			.Ok(_) => {
+				(*st).filePos = offset
+				(*st).lastWasRead = false
+			}
+			.Err(e) => {
+				(*st).filePos = -1
+				(*st).lastWasRead = false
+				return .Err(e)
+			}
+		}
+	}
+	match WriteAllFile(var f, rec.AsSlice()) {
+		.Ok(_) => .()
+		.Err(e) => {
+			(*st).filePos = -1
+			(*st).lastWasRead = false
+			return .Err(e)
+		}
+	}
+	let recLen = rec.Len()
+	if recLen > MAX_RETAINED_WRITE_BUF {
+		(*st).writeBuf = List[U8].WithCapacity(4096)
+	}
+	(*st).filePos = offset + recLen
+	(*st).endOffset = offset + recLen
+	(*st).lastWasRead = false
+	let idx = (*st).index
+	i = 0
+	for i < n {
+		_ = idx.Delete(keys[i])
+		i += 1
+	}
+	.Ok(.())
+}
+
 fun DeleteLocked(st: ^KvState, key: String) -> Unit ! KvError {
 	if (*st).closed {
 		return .Err(KvError.New(.Closed, "store is closed"))
@@ -61,6 +286,78 @@ fun SyncLocked(st: ^KvState) -> Unit ! KvError {
 	}
 }
 
+/// In-place heapsort ordering `(keys[i], positions[i])` by `positions[i].offset` ascending.
+fun SortLiveByOffsetAsc(keys: List[String], positions: List[RecordPos]) {
+	let n = positions.Len()
+	if n <= 1 {
+		return
+	}
+	var start = n >> 1
+	for start > 0 {
+		start -= 1
+		var root = start
+		for true {
+			let left = (root << 1) + 1
+			if left >= n {
+				break
+			}
+			var swapIdx = root
+			if positions[swapIdx].offset < positions[left].offset {
+				swapIdx = left
+			}
+			let right = left + 1
+			if right < n && positions[swapIdx].offset < positions[right].offset {
+				swapIdx = right
+			}
+			if swapIdx == root {
+				break
+			}
+			let tk = keys[root]
+			keys.Set(root, keys[swapIdx])
+			keys.Set(swapIdx, tk)
+			let tp = positions[root]
+			positions.Set(root, positions[swapIdx])
+			positions.Set(swapIdx, tp)
+			root = swapIdx
+		}
+	}
+	var end = n - 1
+	for end > 0 {
+		let tk = keys[end]
+		keys.Set(end, keys[0])
+		keys.Set(0, tk)
+		let tp = positions[end]
+		positions.Set(end, positions[0])
+		positions.Set(0, tp)
+		var root: I64 = 0
+		for true {
+			let left = (root << 1) + 1
+			if left >= end {
+				break
+			}
+			var swapIdx = root
+			if positions[swapIdx].offset < positions[left].offset {
+				swapIdx = left
+			}
+			let right = left + 1
+			if right < end && positions[swapIdx].offset < positions[right].offset {
+				swapIdx = right
+			}
+			if swapIdx == root {
+				break
+			}
+			let tk2 = keys[root]
+			keys.Set(root, keys[swapIdx])
+			keys.Set(swapIdx, tk2)
+			let tp2 = positions[root]
+			positions.Set(root, positions[swapIdx])
+			positions.Set(swapIdx, tp2)
+			root = swapIdx
+		}
+		end -= 1
+	}
+}
+
 fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 	if (*st).closed {
 		return .Err(KvError.New(.Closed, "store is closed"))
@@ -78,21 +375,104 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 	(*st).filePos = -1
 	(*st).lastWasRead = false
 	let idx = (*st).index
-	let keys = idx.Keys()
+	let nLive = idx.Len()
+	let liveKeys = List[String].WithCapacity(nLive)
+	let livePos = List[RecordPos].WithCapacity(nLive)
+	for k, p in idx {
+		liveKeys.Push(k)
+		livePos.Push(p)
+	}
+	// Sort live entries by source offset ascending so reads are strictly sequential
+	// and served out of a 64 KiB read window with minimal seek/read syscalls.
+	SortLiveByOffsetAsc(liveKeys, livePos)
+
 	let newIndex = Map[String, RecordPos].New()
-	let readBuf = List[U8].WithCapacity(4096)
-	let writeBuf = (*st).writeBuf
-	var maxRecLen: I64 = 0
+	let srcBuf = List[U8].WithCapacity(COMPACT_BUF_SIZE)
+	let largeValBuf = List[U8].New()
+	let outBuf = (*st).writeBuf
+	outBuf.Clear()
+	outBuf.Reserve(COMPACT_BUF_SIZE)
+	var winStart: I64 = -1
+	var winEnd: I64 = -1
+	var srcFilePos: I64 = -1
+	var maxOutLen: I64 = 0
 	var newOffset: I64 = 0
-	for key in keys {
-		let pos = match idx.Get(key) {
-			.Some(p) => p
-			.None => continue
-		}
-		readBuf.Clear()
+	var i: I64 = 0
+	for i < nLive {
+		let key = liveKeys[i]
+		let pos = livePos[i]
+		var valSlice: Slice[U8] = b""
 		if pos.size > 0 {
-			readBuf.Reserve(pos.size)
-			match SeekFile(var src, pos.offset) {
+			if winStart >= 0 && pos.offset >= winStart && pos.offset + pos.size <= winEnd {
+				let rel = pos.offset - winStart
+				valSlice = srcBuf.AsSlice()[rel..rel + pos.size]
+			} else if pos.size <= COMPACT_BUF_SIZE {
+				if srcFilePos != pos.offset {
+					match SeekFile(var src, pos.offset) {
+						.Ok(_) => {
+							srcFilePos = pos.offset
+						}
+						.Err(e) => {
+							CloseFileQuiet(dst)
+							_ = fs.Remove(tmp)
+							return .Err(e)
+						}
+					}
+				}
+				srcBuf.Clear()
+				let got = match ReadUpTo(var src, srcBuf, COMPACT_BUF_SIZE) {
+					.Ok(n) => n
+					.Err(e) => {
+						CloseFileQuiet(dst)
+						_ = fs.Remove(tmp)
+						return .Err(e)
+					}
+				}
+				if got < pos.size {
+					CloseFileQuiet(dst)
+					_ = fs.Remove(tmp)
+					return .Err(KvError.New(.Corrupt, "unexpected EOF reading value at offset " + pos.offset.ToString()))
+				}
+				winStart = pos.offset
+				winEnd = pos.offset + got
+				srcFilePos = winEnd
+				valSlice = srcBuf.AsSlice()[0..pos.size]
+			} else {
+				largeValBuf.Clear()
+				largeValBuf.Reserve(pos.size)
+				if srcFilePos != pos.offset {
+					match SeekFile(var src, pos.offset) {
+						.Ok(_) => {
+							srcFilePos = pos.offset
+						}
+						.Err(e) => {
+							CloseFileQuiet(dst)
+							_ = fs.Remove(tmp)
+							return .Err(e)
+						}
+					}
+				}
+				let got = match ReadUpTo(var src, largeValBuf, pos.size) {
+					.Ok(n) => n
+					.Err(e) => {
+						CloseFileQuiet(dst)
+						_ = fs.Remove(tmp)
+						return .Err(e)
+					}
+				}
+				if got != pos.size {
+					CloseFileQuiet(dst)
+					_ = fs.Remove(tmp)
+					return .Err(KvError.New(.Corrupt, "unexpected EOF reading value at offset " + pos.offset.ToString()))
+				}
+				srcFilePos = pos.offset + pos.size
+				valSlice = largeValBuf.AsSlice()
+			}
+		}
+		let keyBytes = key.Bytes()
+		let recLen = RecordSize(keyBytes.Len(), pos.size)
+		if outBuf.Len() > 0 && outBuf.Len() + recLen > COMPACT_BUF_SIZE {
+			match WriteAllFile(var dst, outBuf.AsSlice()) {
 				.Ok(_) => .()
 				.Err(e) => {
 					CloseFileQuiet(dst)
@@ -100,41 +480,23 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 					return .Err(e)
 				}
 			}
-			let got = match ReadUpTo(var src, readBuf, pos.size) {
-				.Ok(n) => n
-				.Err(e) => {
-					CloseFileQuiet(dst)
-					_ = fs.Remove(tmp)
-					return .Err(e)
-				}
-			}
-			if got != pos.size {
-				CloseFileQuiet(dst)
-				_ = fs.Remove(tmp)
-				return .Err(KvError.New(.Corrupt, "unexpected EOF reading value at offset " + pos.offset.ToString()))
-			}
+			outBuf.Clear()
 		}
-		let keyBytes = key.Bytes()
-		EncodeRecordInto(writeBuf, 0u8, keyBytes, readBuf.AsSlice())
-		let recLen = writeBuf.Len()
-		if recLen > maxRecLen {
-			maxRecLen = recLen
-		}
-		match WriteAllFile(var dst, writeBuf.AsSlice()) {
-			.Ok(_) => .()
-			.Err(e) => {
-				CloseFileQuiet(dst)
-				_ = fs.Remove(tmp)
-				return .Err(e)
-			}
+		EncodeRecordAppendInto(outBuf, 0u8, keyBytes, valSlice)
+		if outBuf.Len() > maxOutLen {
+			maxOutLen = outBuf.Len()
 		}
 		let valueOffset = newOffset + HEADER_SIZE + keyBytes.Len()
 		newIndex.Set(key, RecordPos{ offset: valueOffset; size: pos.size })
 		newOffset += recLen
+		i += 1
 	}
-	EncodeRecordInto(writeBuf, FLAG_TOMBSTONE, b"", b"")
-	let trailerLen = writeBuf.Len()
-	match WriteAllFile(var dst, writeBuf.AsSlice()) {
+	EncodeRecordAppendInto(outBuf, FLAG_TOMBSTONE, b"", b"")
+	newOffset += HEADER_SIZE
+	if outBuf.Len() > maxOutLen {
+		maxOutLen = outBuf.Len()
+	}
+	match WriteAllFile(var dst, outBuf.AsSlice()) {
 		.Ok(_) => .()
 		.Err(e) => {
 			CloseFileQuiet(dst)
@@ -142,7 +504,7 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 			return .Err(e)
 		}
 	}
-	newOffset += trailerLen
+	outBuf.Clear()
 	match dst.Sync() {
 		.Ok(_) => .()
 		.Err(e) => {
@@ -170,6 +532,7 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 				}
 				.Err(_) => {
 					(*st).closed = true
+					(*st).closedFlag.Store(true)
 				}
 			}
 			return .Err(WrapIo("rename compact temp failed", e))
@@ -179,6 +542,7 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 		.Ok(f) => f
 		.Err(e) => {
 			(*st).closed = true
+			(*st).closedFlag.Store(true)
 			return .Err(WrapIo("reopen after compact failed", e))
 		}
 	}
@@ -187,6 +551,7 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 		.Err(e) => {
 			CloseFileQuiet(newFile)
 			(*st).closed = true
+			(*st).closedFlag.Store(true)
 			return .Err(WrapIo("seek after compact failed", e))
 		}
 	}
@@ -195,7 +560,7 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 	(*st).endOffset = newOffset
 	(*st).filePos = newOffset
 	(*st).lastWasRead = false
-	if maxRecLen > 65536 {
+	if maxOutLen > MAX_RETAINED_WRITE_BUF {
 		(*st).writeBuf = List[U8].WithCapacity(4096)
 	}
 	.Ok(.())
@@ -263,47 +628,116 @@ fun SortStringsAsc(items: List[String]) {
 	}
 }
 
-fun KeysWithPrefixLocked(st: ^KvState, prefix: String) -> List[String] ! KvError {
+fun ScanPrefixIntoLocked(st: ^KvState, prefix: Slice[U8], dst: List[String]) -> Unit ! KvError {
 	if (*st).closed {
 		return .Err(KvError.New(.Closed, "store is closed"))
 	}
-	let all = (*st).index.Keys()
-	let out = List[String].New()
-	var i: I64 = 0
-	let n = all.Len()
-	for i < n {
-		let k = all[i]
-		if prefix.Len() == 0 || k.StartsWith(prefix) {
-			out.Push(k)
+	dst.Clear()
+	let idx = (*st).index
+	if prefix.Len() == 0 {
+		for k, _ in idx {
+			dst.Push(k)
 		}
-		i += 1
+	} else {
+		for k, _ in idx {
+			if HasPrefixBytes(k.Bytes(), prefix) {
+				dst.Push(k)
+			}
+		}
 	}
-	SortStringsAsc(out)
-	.Ok(out)
+	SortStringsAsc(dst)
+	.Ok(.())
 }
 
-fun ScanRangeLocked(st: ^KvState, startKey: String, endKey: String) -> List[String] ! KvError {
+fun ScanRangeBytesIntoLocked(
+	st: ^KvState,
+	startKey: Slice[U8],
+	endKey: Slice[U8],
+	dst: List[String],
+) -> Unit ! KvError {
 	if (*st).closed {
 		return .Err(KvError.New(.Closed, "store is closed"))
 	}
-	let out = List[String].New()
-	if endKey.Len() > 0 && startKey >= endKey {
-		return .Ok(out)
+	dst.Clear()
+	let hasStart = startKey.Len() > 0
+	let hasEnd = endKey.Len() > 0
+	if hasStart && hasEnd && CompareBytes(startKey, endKey) >= 0 {
+		return .Ok(.())
 	}
-	let all = (*st).index.Keys()
-	var i: I64 = 0
-	let n = all.Len()
-	for i < n {
-		let k = all[i]
-		let geStart = startKey.Len() == 0 || k >= startKey
-		let ltEnd = endKey.Len() == 0 || k < endKey
+	let idx = (*st).index
+	for k, _ in idx {
+		let kb = k.Bytes()
+		let geStart = !hasStart || CompareBytes(kb, startKey) >= 0
+		let ltEnd = !hasEnd || CompareBytes(kb, endKey) < 0
 		if geStart && ltEnd {
-			out.Push(k)
+			dst.Push(k)
+		}
+	}
+	SortStringsAsc(dst)
+	.Ok(.())
+}
+
+fun ForEachPrefixLocked(
+	st: ^KvState,
+	prefix: Slice[U8],
+	valBuf: List[U8],
+	visit: (String, Slice[U8]) -> Bool,
+) -> Unit ! KvError {
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
+	let keys = List[String].New()
+	try ScanPrefixIntoLocked(st, prefix, keys)
+	let idx = (*st).index
+	var f = (*st).file
+	var i: I64 = 0
+	let n = keys.Len()
+	for i < n {
+		let key = keys[i]
+		let pos = match idx.Get(key) {
+			.Some(p) => p
+			.None => {
+				i += 1
+				continue
+			}
+		}
+		valBuf.Clear()
+		if pos.size > 0 {
+			valBuf.Reserve(pos.size)
+			if (*st).filePos != pos.offset || !(*st).lastWasRead {
+				match SeekFile(var f, pos.offset) {
+					.Ok(_) => {
+						(*st).filePos = pos.offset
+					}
+					.Err(e) => {
+						(*st).filePos = -1
+						(*st).lastWasRead = false
+						return .Err(e)
+					}
+				}
+			}
+			let got = match ReadUpTo(var f, valBuf, pos.size) {
+				.Ok(gotN) => gotN
+				.Err(e) => {
+					(*st).filePos = -1
+					(*st).lastWasRead = false
+					return .Err(e)
+				}
+			}
+			if got != pos.size {
+				(*st).filePos = -1
+				(*st).lastWasRead = false
+				return .Err(KvError.New(.Corrupt, "unexpected EOF reading value at offset " + pos.offset.ToString()))
+			}
+			(*st).filePos = pos.offset + pos.size
+			(*st).lastWasRead = true
+		}
+		if !visit(key, valBuf.AsSlice()) {
+			break
 		}
 		i += 1
 	}
-	SortStringsAsc(out)
-	.Ok(out)
+	.Ok(.())
 }
 
 def Kv {
@@ -312,13 +746,9 @@ def Kv {
 		(*self.state).path
 	}
 
-	/// Returns `true` after `Close` has been called.
+	/// Returns `true` after `Close` has been called (lock-free atomic load).
 	pub fun IsClosed(self) -> Bool {
-		let st = self.state
-		LockState(st)
-		let closed = (*st).closed
-		UnlockState(st)
-		closed
+		(*self.state).closedFlag.Load()
 	}
 
 	/// Inserts or overwrites `key` with raw `value` bytes (appends to the data log).
@@ -336,6 +766,36 @@ def Kv {
 		let st = self.state
 		LockState(st)
 		let r = PutLocked(st, key, bytes)
+		UnlockState(st)
+		r
+	}
+
+	/// Inserts or overwrites all `entries` in a single coalesced log write under one lock.
+	/// Validates every key and value before writing; on validation error nothing is written.
+	pub fun PutBatch(self, entries: Slice[KvEntry]) -> Unit ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = PutBatchLocked(st, entries)
+		UnlockState(st)
+		r
+	}
+
+	/// Inserts or overwrites all UTF-8 string `entries` in a single coalesced log write under one lock.
+	/// Validates every key and value before writing; on validation error nothing is written.
+	pub fun PutStringBatch(self, entries: Slice[KvStringEntry]) -> Unit ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = PutStringBatchLocked(st, entries)
+		UnlockState(st)
+		r
+	}
+
+	/// Appends delete tombstones for all `keys` in a single coalesced log write under one lock.
+	/// Validates every key before writing; on validation error nothing is written.
+	pub fun DeleteBatch(self, keys: Slice[String]) -> Unit ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = DeleteBatchLocked(st, keys)
 		UnlockState(st)
 		r
 	}
@@ -395,11 +855,55 @@ def Kv {
 		r
 	}
 
-	/// Returns all live keys starting with `prefix`, sorted lexicographically ascending.
-	pub fun KeysWithPrefix(self, prefix: String) -> List[String] ! KvError {
+	/// Writes all live keys starting with `prefix` into caller-provided `dst` (sorted ascending).
+	/// Clears `dst` first; achieves zero allocations once `dst` has sufficient capacity.
+	pub fun KeysWithPrefixInto(self, prefix: String, dst: List[String]) -> Unit ! KvError {
 		let st = self.state
 		LockState(st)
-		let r = KeysWithPrefixLocked(st, prefix)
+		let r = ScanPrefixIntoLocked(st, prefix.Bytes(), dst)
+		UnlockState(st)
+		r
+	}
+
+	/// Writes all live keys starting with raw byte `prefix` into caller-provided `dst` (sorted ascending).
+	/// Clears `dst` first; achieves zero allocations once `dst` has sufficient capacity.
+	pub fun ScanPrefixInto(self, prefix: Slice[U8], dst: List[String]) -> Unit ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = ScanPrefixIntoLocked(st, prefix, dst)
+		UnlockState(st)
+		r
+	}
+
+	/// Returns all live keys starting with `prefix`, sorted lexicographically ascending.
+	pub fun KeysWithPrefix(self, prefix: String) -> List[String] ! KvError {
+		let out = List[String].New()
+		let st = self.state
+		LockState(st)
+		let r = ScanPrefixIntoLocked(st, prefix.Bytes(), out)
+		UnlockState(st)
+		match r {
+			.Ok(_) => .Ok(out)
+			.Err(e) => .Err(e)
+		}
+	}
+
+	/// Writes all live keys in half-open lexicographic range `[startKey, endKey)` into `dst` (sorted ascending).
+	/// Empty `startKey` is unbounded below; empty `endKey` is unbounded above.
+	pub fun ScanRangeInto(self, startKey: String, endKey: String, dst: List[String]) -> Unit ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = ScanRangeBytesIntoLocked(st, startKey.Bytes(), endKey.Bytes(), dst)
+		UnlockState(st)
+		r
+	}
+
+	/// Writes all live keys in half-open byte range `[startKey, endKey)` into `dst` (sorted ascending).
+	/// Empty `startKey` is unbounded below; empty `endKey` is unbounded above.
+	pub fun ScanRangeBytesInto(self, startKey: Slice[U8], endKey: Slice[U8], dst: List[String]) -> Unit ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = ScanRangeBytesIntoLocked(st, startKey, endKey, dst)
 		UnlockState(st)
 		r
 	}
@@ -407,9 +911,29 @@ def Kv {
 	/// Returns all live keys in half-open lexicographic range `[startKey, endKey)`, sorted ascending.
 	/// Empty `startKey` is unbounded below; empty `endKey` is unbounded above.
 	pub fun ScanRange(self, startKey: String, endKey: String) -> List[String] ! KvError {
+		let out = List[String].New()
 		let st = self.state
 		LockState(st)
-		let r = ScanRangeLocked(st, startKey, endKey)
+		let r = ScanRangeBytesIntoLocked(st, startKey.Bytes(), endKey.Bytes(), out)
+		UnlockState(st)
+		match r {
+			.Ok(_) => .Ok(out)
+			.Err(e) => .Err(e)
+		}
+	}
+
+	/// Iterates over all live keys matching byte `prefix` in sorted ascending order, reading each
+	/// value directly into caller-reused `valBuf` (zero value allocations per entry).
+	/// Stops early when `visit` returns `false`. Callers must not re-enter this `Kv` instance inside `visit`.
+	pub fun ForEachPrefix(
+		self,
+		prefix: Slice[U8],
+		valBuf: List[U8],
+		visit: (String, Slice[U8]) -> Bool,
+	) -> Unit ! KvError {
+		let st = self.state
+		LockState(st)
+		let r = ForEachPrefixLocked(st, prefix, valBuf, visit)
 		UnlockState(st)
 		r
 	}
@@ -440,6 +964,7 @@ def Kv {
 			var f = (*st).file
 			f.Close()
 			(*st).closed = true
+			(*st).closedFlag.Store(true)
 		}
 		UnlockState(st)
 	}
