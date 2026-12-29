@@ -1,8 +1,10 @@
 # kv
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin, zero-dependency embedded single-file persistent key-value store for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
-Bitcask-style append-only data log + write-ahead log recovery + in-memory hash index + online compaction + CRC32C checksums. Zero FFI, zero external dependencies, zero `unsafe`, and pure Lin package boundary. Requires a filesystem-capable target (`@file:When(BuildTarget.HAS_FS)`); tested with Lin `0.21.0`.
+Bitcask-style append-only data log + write-ahead log recovery + in-memory hash index + online compaction + CRC32C checksums. Zero FFI, zero external dependencies, zero `unsafe`, and pure Lin package boundary. Requires a filesystem-capable target (`@file:When(BuildTarget.HAS_FS)`) and Lin `>=0.22.0`.
 
 ## Features
 
@@ -12,8 +14,8 @@ Bitcask-style append-only data log + write-ahead log recovery + in-memory hash i
   - Castagnoli CRC32C over `[flags..val]` (flags + lengths + key + value).
   - `flags` bit 0 = tombstone; reserved bits are rejected as corruption.
 - **Hardware-accelerated CRC32C with scalar fallback**: uses `core.cpu.Crc32cSlice` gated by `core.cpu.Has(.Sse42)` (x86_64) / `core.cpu.Has(.Crc32)` (ARM64), falling back to static `.rodata` `Slice[U32]` slicing-by-4 tables plus byte tail; verified against RFC 3720 / iSCSI vectors (`CRC32C("123456789") == 0xE3069283`, 32×0x00, 32×0xFF, ascending/descending 0..31, incremental split). No third-party dependency, no FFI, no hand-written `unsafe`.
-- **In-memory hash index**: `Map[String, RecordPos { offset, size }]`, where `offset` is the value byte position and `size` is the value byte length. `Get` does one `Seek` plus one sequential `Read` (chunked only above the runtime's 64 KiB single-read cap) and returns the value bytes.
-- **CRUD semantics**: `Put` / `PutString` overwrite by appending a newer record (duplicate keys resolve to the latest record); `Delete` appends a tombstone (idempotent for absent keys); `Get` returns `?List[U8]`; `Has`, `Count`, `Keys` are lock-protected snapshots.
+- **In-memory hash index**: `Map[String, RecordPos { offset, size }]`, where `offset` is the value byte position and `size` is the value byte length. `Get` does one `Seek` plus one sequential `Read` (chunked only above the runtime's 64 KiB single-read cap) and returns the value bytes. `GetInto(key, dst)` reads directly into a caller-supplied buffer.
+- **CRUD & scan semantics**: `Put` / `PutString` overwrite by appending a newer record (duplicate keys resolve to the latest record) using zero-alloc `EncodeRecordInto` and reusable `writeBuf`; `Delete` appends a tombstone (idempotent for absent keys); `Get` returns `?List[U8]`; `Has`, `Count`, `Keys`, `KeysWithPrefix`, and `ScanRange` (sorted) are lock-protected snapshots.
 - **Online compaction**: `Compact()` streams live records to `<path>.compact.tmp`, appends a 15-byte empty-key tombstone trailer sentinel, calls `Sync`, closes the temp file, closes the old handle, atomically `Rename`s temp over the original, reopens, and swaps the in-memory index. Removes overwritten records and tombstones.
 - **Crash recovery**:
   - Rebuilds the index by scanning from offset 0 and verifying magic/flags/length limits/CRC32C.
@@ -28,12 +30,12 @@ Bitcask-style append-only data log + write-ahead log recovery + in-memory hash i
 
 ## Installation
 
-This package is local-only/work-in-progress until published. From a workspace containing `kv/`:
-
 ```toml
 [dependencies]
-kv = { path = "../kv" } # local development only; published packages use a registry version
+"lin-community/kv" = "0.2.3"
 ```
+
+Requires Lin `>=0.22.0`.
 
 ```bash
 lin fetch .
@@ -109,11 +111,14 @@ pub fun Main() -> I64 {
 | `IsClosed() -> Bool` | Whether `Close` has been called. |
 | `Put(key: String, value: Slice[U8]) -> Unit ! KvError` | Append live record for raw value bytes. |
 | `PutString(key: String, value: String) -> Unit ! KvError` | Append live record for UTF-8 string bytes. |
+| `GetInto(key: String, dst: List[U8]) -> Bool ! KvError` | Read latest value bytes into `dst`; returns `false` when absent. |
 | `Get(key: String) -> ?List[U8] ! KvError` | Latest value bytes, or `.None` when absent. |
 | `Has(key: String) -> Bool ! KvError` | Whether key has a live value. |
 | `Delete(key: String) -> Unit ! KvError` | Append tombstone; idempotent for absent keys. |
 | `Count() -> I64 ! KvError` | Number of live keys. |
 | `Keys() -> List[String] ! KvError` | Snapshot list of live keys (order unspecified). |
+| `KeysWithPrefix(prefix: String) -> List[String] ! KvError` | Sorted snapshot of live keys matching `prefix`. |
+| `ScanRange(startKey: String, endKey: String) -> List[String] ! KvError` | Sorted snapshot of live keys in `[startKey, endKey)`. |
 | `Sync() -> Unit ! KvError` | Flush/sync file (no-op on read-only). |
 | `Compact() -> Unit ! KvError` | Rewrite live records to temp file + atomic rename. |
 | `Close() -> Unit` | Close handle; idempotent. |
@@ -122,7 +127,7 @@ pub fun Main() -> I64 {
 
 - `KvErrorKind`: `InvalidKey`, `KeyTooLarge`, `ValueTooLarge`, `Corrupt`, `Closed`, `ReadOnly`, `Io`, `InvalidConfig`.
 - `KvError { kind; message }`, `KvError.New(kind, message)`, `Kind()`, `ToString()` => `"kv: <kind>: <message>"`.
-- Exported record codec helpers (Sans-IO): `HEADER_SIZE`, `MAGIC_0`, `MAGIC_1`, `FLAG_TOMBSTONE`, `RecordHeader`, `RecordPos`, `RecordSize`, `IsTombstone`, `IsTrailerHeader`, `EncodeRecord`, `EncodeTombstone`, `EncodeTrailer`, `DecodeHeader`, `VerifyRecordCrc`, `ReadU32LE`, `WriteU32LE`, `AppendU32LE`, `CRC32C_POLY`, `Crc32c`, `Crc32cUpdate`.
+- Exported record codec helpers (Sans-IO): `HEADER_SIZE`, `MAGIC_0`, `MAGIC_1`, `FLAG_TOMBSTONE`, `RecordHeader`, `RecordPos`, `RecordSize`, `IsTombstone`, `IsTrailerHeader`, `EncodeRecord`, `EncodeRecordInto`, `EncodeTombstone`, `EncodeTrailer`, `DecodeHeader`, `VerifyRecordCrc`, `ReadU32LE`, `WriteU32LE`, `AppendU32LE`, `CRC32C_POLY`, `Crc32c`, `Crc32cUpdate`.
 
 ## Crash Recovery
 
@@ -144,7 +149,7 @@ On `Open`/`OpenWith`, the store scans the log from offset 0 and rebuilds the ind
 
 ## Performance Baselines
 
-Environment: Lin `0.21.0`, `aarch64-macos`, `lin bench . --samples 5 --time 200ms`. Numbers below are real measured medians and allocation counts from the package benchmark suite (machine load may shift medians; all benches consume results through `b.Keep`).
+Historical baseline measured on Lin `0.21.0`, `aarch64-macos`, `lin bench . --samples 5 --time 200ms` (prior to `0.2.3` `EncodeRecordInto`/`writeBuf` reuse, `GetInto`, and subtraction-form CRC32C bounds). Numbers below are real measured medians and allocation counts from the package benchmark suite (machine load may shift medians; all benches consume results through `b.Keep`).
 
 | Benchmark | Median | Throughput | B/op | allocs/op | Reference target |
 | :--- | ---: | ---: | ---: | ---: | :--- |
@@ -161,11 +166,11 @@ Note: with Lin `0.21.0` and `core.cpu.Crc32cSlice` gated by `core.cpu.Has`, both
 
 - **Single process / single instance**: no cross-process file locking; opening the same path through two `Kv` instances at once is unsupported and can corrupt the log.
 - **Single lock**: every operation (including `Get`) is serialized through one instance-level `Channel[Bool]` semaphore because readers share one file handle and index; concurrent reads do not scale across cores.
-- **Not a full database**: no multi-key transactions, batches, snapshots, secondary indexes, range queries, TTL/expiry, compression, or encryption.
-- **Value memory copy**: `Put`/`Compact` build one contiguous record buffer of `15 + keyLen + valLen` bytes (bounded by `maxValueBytes`), and `Get` returns a fresh `List[U8]`.
+- **Not a full database**: supports sorted key scans (`KeysWithPrefix`/`ScanRange`), but no multi-key transactions, batches, snapshots, secondary indexes, TTL/expiry, compression, or encryption.
+- **Value memory copy**: `Put`/`Compact` reuse an internal contiguous `writeBuf` via `EncodeRecordInto` (`15 + keyLen + valLen` bytes, bounded by `maxValueBytes`); `Get` returns a fresh `List[U8]`, while `GetInto` writes into a caller-supplied buffer.
 - **Recovery rewrite cost**: truncating a torn tail rewrites the valid prefix via a temp file + rename, requiring free disk space about the size of the valid log. There is no directory `fsync`; rename durability depends on the OS/filesystem.
 - **Temp names**: compaction/truncation use fixed sibling names `<path>.compact.tmp` / `<path>.trunc.tmp`; safe for one instance, not for multiple writers on the same path.
-- **`Sync` on Linux in Lin 0.21.0**: `std.fs.File.Sync` now performs `fflush` + `fileno` + `fsync` on Linux (fixed in Lin `0.21.0`, previously tracked in workspace `LIN_ISSUES.md #ISSUE-065`), matching macOS/Windows durability semantics. In `kv@0.2.0`, the dual-handle read workaround for Lin `0.20.2` (`#ISSUE-073`) was also removed; a single read-write handle is used with explicit `Seek` on read/write transitions. Directory `fsync` after `Rename` is still not performed.
+- **`Sync` and handle management**: `std.fs.File.Sync` performs `fflush` + `fileno` + `fsync` on Linux as well as macOS/Windows (since Lin `0.21.0`), and `kv` uses a single read-write handle with explicit `Seek` on read/write transitions. Directory `fsync` after `Rename` is still not performed.
 - **Read-only truncated open**: read-only mode recovers the valid prefix in memory but does not rewrite the file; reopening writable can later perform the truncation rewrite.
 - **Limits/format**: lengths are 32-bit in the record header; there is no format version field or migration beyond magic/flags, and `Keys()` order is unspecified. No live iterators during mutation (use `Keys()` snapshot + `Get`).
 
