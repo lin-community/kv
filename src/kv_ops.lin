@@ -82,6 +82,7 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 	let newIndex = Map[String, RecordPos].New()
 	let readBuf = List[U8].WithCapacity(4096)
 	let writeBuf = (*st).writeBuf
+	var maxRecLen: I64 = 0
 	var newOffset: I64 = 0
 	for key in keys {
 		let pos = match idx.Get(key) {
@@ -116,6 +117,9 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 		let keyBytes = key.Bytes()
 		EncodeRecordInto(writeBuf, 0u8, keyBytes, readBuf.AsSlice())
 		let recLen = writeBuf.Len()
+		if recLen > maxRecLen {
+			maxRecLen = recLen
+		}
 		match WriteAllFile(var dst, writeBuf.AsSlice()) {
 			.Ok(_) => .()
 			.Err(e) => {
@@ -191,6 +195,9 @@ fun CompactLocked(st: ^KvState) -> Unit ! KvError {
 	(*st).endOffset = newOffset
 	(*st).filePos = newOffset
 	(*st).lastWasRead = false
+	if maxRecLen > 65536 {
+		(*st).writeBuf = List[U8].WithCapacity(4096)
+	}
 	.Ok(.())
 }
 

@@ -1,0 +1,25 @@
+//! Thread-safe instance lock backed by a 1-slot `Channel[Bool]` semaphore.
+
+@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+
+struct KvLock {
+	sem: Channel[Bool]
+}
+
+def KvLock {
+	fun New() -> KvLock {
+		let sem = Channel[Bool].New(1)
+		_ = sem.TrySend(true)
+		KvLock{ sem: sem }
+	}
+
+	fun Lock(self) {
+		let sem = self.sem
+		_ = <-sem
+	}
+
+	fun Unlock(self) {
+		let sem = self.sem
+		_ = sem.TrySend(true)
+	}
+}

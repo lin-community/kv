@@ -1,0 +1,15 @@
+//! No-op instance lock for single-threaded targets (such as `wasm32-wasi`).
+
+@file:When(BuildTarget.HAS_FS && !BuildTarget.HAS_THREADS)
+
+struct KvLock {}
+
+def KvLock {
+	fun New() -> KvLock {
+		KvLock{}
+	}
+
+	fun Lock(self) {}
+
+	fun Unlock(self) {}
+}

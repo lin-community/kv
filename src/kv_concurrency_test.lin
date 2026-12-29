@@ -188,3 +188,156 @@ fun TestConcurrentMixedPutGetDelete(t: ^testing.Test) {
 	_ = fs.Remove(p + ".compact.tmp")
 	_ = fs.Remove(p + ".trunc.tmp")
 }
+
+@Test
+fun TestConcurrent8WorkersWithCompactionGetIntoAndScansRace(t: ^testing.Test) {
+	let p = KvConcPath(t, "concurrent_compact.kv")
+	let store = match Open(p) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+	let workers: I64 = 8
+	let iters: I64 = 120
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workers {
+		let worker = w
+		let sharedStore = store
+		tasks.Push(spawn {
+			var ok = true
+			let dst = List[U8].WithCapacity(64)
+			var i: I64 = 0
+			for i < iters {
+				let ownKey = "p" + worker.ToString() + ":" + (i % 12).ToString()
+				let val = "v-" + worker.ToString() + "-" + i.ToString()
+				match sharedStore.PutString(ownKey, val) {
+					.Ok(_) => .()
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match sharedStore.GetInto(ownKey, dst) {
+					.Ok(hit) => {
+						if !hit || !KvConcBytesEqString(dst, val) {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				if i % 9 == 0 {
+					match sharedStore.Delete(ownKey) {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+					match sharedStore.GetInto(ownKey, dst) {
+						.Ok(hit) => {
+							if hit {
+								ok = false
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				if i % 15 == 0 {
+					match sharedStore.KeysWithPrefix("p" + worker.ToString() + ":") {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+					match sharedStore.ScanRange("p0:", "p9:") {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				if worker == 0 && i % 30 == 15 {
+					match sharedStore.Compact() {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				if worker == 1 && i % 40 == 20 {
+					match sharedStore.Sync() {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				i += 1
+			}
+			if ok { 1 } else { 0 }
+		})
+		w += 1
+	}
+	var passed: I64 = 0
+	for task in tasks {
+		passed += task.Join()
+	}
+	t.Equal(passed, workers, "all 8 concurrent read/write/delete/compact/scan workers succeeded")
+
+	// Snapshot all surviving key-value pairs before reopen.
+	let snapKeys = match store.KeysWithPrefix("p") {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("KeysWithPrefix failed: " + e.ToString())
+			List[String].New()
+		}
+	}
+	let snapVals: List[String] = []
+	for key in snapKeys {
+		match store.Get(key) {
+			.Ok(opt) => match opt {
+				.Some(bytes) => snapVals.Push(String.FromBytes(bytes.AsSlice()))
+				.None => t.Fail("missing key in snapshot: " + key)
+			}
+			.Err(e) => t.Fail("Get in snapshot failed: " + e.ToString())
+		}
+	}
+	match store.Sync() {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("Sync before close failed: " + e.ToString())
+	}
+	store.Close()
+
+	// Reopen and verify every single surviving key and value byte-for-byte.
+	let reopened = match Open(p) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Reopen failed: " + e.ToString())
+			return
+		}
+	}
+	let reopenedCount = match reopened.Count() {
+		.Ok(c) => c
+		.Err(_) => -1
+	}
+	t.Equal(reopenedCount, snapKeys.Len(), "reopen count matches snapshot")
+	var idx: I64 = 0
+	for idx < snapKeys.Len() {
+		let k = snapKeys[idx]
+		let want = snapVals[idx]
+		match reopened.Get(k) {
+			.Ok(opt) => match opt {
+				.Some(bytes) => t.Equal(String.FromBytes(bytes.AsSlice()), want, "reopen value matches for " + k)
+				.None => t.Fail("key lost on reopen: " + k)
+			}
+			.Err(e) => t.Fail("reopen Get failed: " + e.ToString())
+		}
+		idx += 1
+	}
+	reopened.Close()
+}

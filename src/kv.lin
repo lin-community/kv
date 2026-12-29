@@ -16,6 +16,9 @@ pub const DEFAULT_MAX_KEY_BYTES: I64 = 4096
 /// Default maximum value size in bytes (16 MiB).
 pub const DEFAULT_MAX_VALUE_BYTES: I64 = 16_777_216
 
+/// Maximum representable key or value length in the 32-bit wire header (`U32.Max`).
+const MAX_RECORD_FIELD_BYTES: I64 = 4_294_967_295
+
 /// Options configuring a `Kv` store instance.
 pub struct KvOptions {
 	pub maxKeyBytes: I64 = DEFAULT_MAX_KEY_BYTES
@@ -45,11 +48,11 @@ def KvOptions {
 
 	/// Validates that configured limits are sane.
 	pub fun Validate(self) -> Unit ! KvError {
-		if self.maxKeyBytes <= 0 {
-			return .Err(KvError.New(.InvalidConfig, "maxKeyBytes must be > 0"))
+		if self.maxKeyBytes <= 0 || self.maxKeyBytes > MAX_RECORD_FIELD_BYTES {
+			return .Err(KvError.New(.InvalidConfig, "maxKeyBytes must be in 1..4294967295"))
 		}
-		if self.maxValueBytes < 0 {
-			return .Err(KvError.New(.InvalidConfig, "maxValueBytes must be >= 0"))
+		if self.maxValueBytes < 0 || self.maxValueBytes > MAX_RECORD_FIELD_BYTES {
+			return .Err(KvError.New(.InvalidConfig, "maxValueBytes must be in 0..4294967295"))
 		}
 		.Ok(.())
 	}
@@ -66,7 +69,7 @@ struct KvState {
 	maxKeyBytes: I64
 	maxValueBytes: I64
 	readOnly: Bool
-	lock: Channel[Bool]
+	lock: KvLock
 	file: fs.File
 	index: Map[String, RecordPos]
 	writeBuf: List[U8]
@@ -97,13 +100,11 @@ fun CloseFileQuiet(file: fs.File) {
 }
 
 fun LockState(st: ^KvState) {
-	let sem = (*st).lock
-	_ = <-sem
+	(*st).lock.Lock()
 }
 
 fun UnlockState(st: ^KvState) {
-	let sem = (*st).lock
-	_ = sem.TrySend(true)
+	(*st).lock.Unlock()
 }
 
 fun ValidateKeyBytes(key: Slice[U8], maxKeyBytes: I64) -> Unit ! KvError {
@@ -172,19 +173,6 @@ fun SeekFile(var file: fs.File, offset: I64) -> Unit ! KvError {
 		.Ok(_) => .Ok(.())
 		.Err(e) => .Err(WrapIo("seek failed", e))
 	}
-}
-
-fun ReadAtOffset(var file: fs.File, offset: I64, size: I64) -> List[U8] ! KvError {
-	let out = List[U8].WithCapacity(size)
-	if size == 0 {
-		return .Ok(out)
-	}
-	try SeekFile(var file, offset)
-	let got = try ReadUpTo(var file, out, size)
-	if got != size {
-		return .Err(KvError.New(.Corrupt, "unexpected EOF reading value at offset " + offset.ToString()))
-	}
-	.Ok(out)
 }
 
 /// Scans the data log from offset 0, rebuilding the index. A truncated header or body
@@ -408,14 +396,12 @@ pub fun OpenWith(path: String, opts: KvOptions) -> Kv ! KvError {
 			}
 		}
 	}
-	let sem = Channel[Bool].New(1)
-	_ = sem.TrySend(true)
 	let state = box KvState{
 		path: path
 		maxKeyBytes: opts.maxKeyBytes
 		maxValueBytes: opts.maxValueBytes
 		readOnly: opts.readOnly
-		lock: sem
+		lock: KvLock.New()
 		file: file
 		index: scan.index
 		writeBuf: List[U8].WithCapacity(4096)
@@ -537,7 +523,14 @@ fun GetIntoLocked(st: ^KvState, key: String, dst: List[U8]) -> Bool ! KvError {
 			}
 		}
 	}
-	let got = try ReadUpTo(var f, dst, pos.size)
+	let got = match ReadUpTo(var f, dst, pos.size) {
+		.Ok(n) => n
+		.Err(e) => {
+			(*st).filePos = -1
+			(*st).lastWasRead = false
+			return .Err(e)
+		}
+	}
 	if got != pos.size {
 		(*st).filePos = -1
 		(*st).lastWasRead = false
@@ -577,7 +570,14 @@ fun GetLocked(st: ^KvState, key: String) -> ?List[U8] ! KvError {
 		}
 	}
 	let value = List[U8].WithCapacity(pos.size)
-	let got = try ReadUpTo(var f, value, pos.size)
+	let got = match ReadUpTo(var f, value, pos.size) {
+		.Ok(n) => n
+		.Err(e) => {
+			(*st).filePos = -1
+			(*st).lastWasRead = false
+			return .Err(e)
+		}
+	}
 	if got != pos.size {
 		(*st).filePos = -1
 		(*st).lastWasRead = false

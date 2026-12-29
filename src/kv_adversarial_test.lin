@@ -395,4 +395,183 @@ fun TestAdversarialBoundariesAndPathErrors(t: ^testing.Test) {
 	let missingRo = path.Path.New(root).Join("missing_ro.kv").ToString()
 	let eRo = KvAdvErr(t, OpenWith(missingRo, KvOptions.ReadOnly()), "Open readOnly missing")
 	t.Equal(eRo.kind, KvErrorKind.Io, "readOnly missing kind Io")
+
+	// Limits exceeding 32-bit wire header length capacity are rejected fail-closed.
+	let overKey = KvOptions{ maxKeyBytes: 4_294_967_296; maxValueBytes: 1024; readOnly: false }
+	let eOverKey = KvAdvErr(t, OpenWith(KvAdvPath(t, "over_key.kv"), overKey), "maxKeyBytes > U32.Max")
+	t.Equal(eOverKey.kind, KvErrorKind.InvalidConfig, "maxKeyBytes > U32.Max kind")
+	let overVal = KvOptions{ maxKeyBytes: 1024; maxValueBytes: 4_294_967_296; readOnly: false }
+	let eOverVal = KvAdvErr(t, OpenWith(KvAdvPath(t, "over_val.kv"), overVal), "maxValueBytes > U32.Max")
+	t.Equal(eOverVal.kind, KvErrorKind.InvalidConfig, "maxValueBytes > U32.Max kind")
+}
+
+@Test
+fun TestAdversarialTornWriteEveryByteAndTombstone(t: ^testing.Test) {
+	let p = KvAdvPath(t, "torn_every_byte.kv")
+	let store = KvAdvOk(t, Open(p), "Open")
+	KvAdvPut(t, store, "k1", "v1")
+	KvAdvPut(t, store, "k2", "v2")
+	KvAdvPut(t, store, "k1", "v1-new")
+	KvAdvDel(t, store, "k2")
+	KvAdvPut(t, store, "k3", "v3")
+	store.Close()
+	let base = KvAdvRead(t, p, "read base")
+
+	// Torn live record cut at EVERY single byte boundary (magic, CRC, flags, keyLen, valLen, key, value).
+	let liveRec = KvAdvRec(0u8, "tornkey", "payload-12345")
+	let liveSlice = liveRec.AsSlice()
+	var cut: I64 = 1
+	for cut < liveRec.Len() {
+		let broken = KvAdvAppend(base, liveSlice[0..cut])
+		KvAdvWrite(t, p, broken, "write torn live cut " + cut.ToString())
+		let reopened = KvAdvOk(t, Open(p), "reopen torn live cut " + cut.ToString())
+		t.Equal(KvAdvOk(t, reopened.Count(), "count cut " + cut.ToString()), 2, "2 live keys preserved")
+		t.Equal(KvAdvGetString(t, reopened, "k1"), "v1-new", "overwritten k1 preserved")
+		t.Equal(KvAdvGetString(t, reopened, "k3"), "v3", "k3 preserved")
+		t.Assert(!(reopened.Has("k2").Ok() ?? true), "deleted k2 stays deleted")
+		t.Assert(!(reopened.Has("tornkey").Ok() ?? true), "torn live key rejected")
+		reopened.Close()
+		t.Equal(KvAdvSize(t, p, "size after torn live"), base.Len(), "file truncated to exact valid prefix")
+		cut += 1
+	}
+
+	// Torn tombstone record cut at EVERY single byte boundary must not delete live key k1.
+	let tombRec = EncodeTombstone(KvAdvBytes("k1").AsSlice())
+	let tombSlice = tombRec.AsSlice()
+	cut = 1
+	for cut < tombRec.Len() {
+		let broken = KvAdvAppend(base, tombSlice[0..cut])
+		KvAdvWrite(t, p, broken, "write torn tomb cut " + cut.ToString())
+		let reopened = KvAdvOk(t, Open(p), "reopen torn tomb cut " + cut.ToString())
+		t.Equal(KvAdvGetString(t, reopened, "k1"), "v1-new", "torn tombstone preserves k1")
+		t.Equal(KvAdvOk(t, reopened.Count(), "count tomb cut"), 2, "live count intact")
+		reopened.Close()
+		t.Equal(KvAdvSize(t, p, "size after torn tomb"), base.Len(), "torn tombstone truncated cleanly")
+		cut += 1
+	}
+
+	// Store remains cleanly writable and durable after torn-write recovery.
+	let brokenFinal = KvAdvAppend(base, liveSlice[0..5])
+	KvAdvWrite(t, p, brokenFinal, "write final torn header")
+	let recovered = KvAdvOk(t, Open(p), "reopen final torn")
+	KvAdvPut(t, recovered, "after", "durable")
+	KvAdvOk(t, recovered.Sync(), "sync after recovery")
+	recovered.Close()
+	let verify = KvAdvOk(t, Open(p), "reopen post-recovery write")
+	t.Equal(KvAdvGetString(t, verify, "after"), "durable", "post-recovery write persisted")
+	t.Equal(KvAdvGetString(t, verify, "k1"), "v1-new", "prior k1 still intact")
+	verify.Close()
+}
+
+@Test
+fun TestAdversarialBitFlipEveryFieldAndTrailer(t: ^testing.Test) {
+	let r1 = KvAdvRec(0u8, "alpha", "one")
+	let r2 = KvAdvRec(0u8, "beta", "two-val")
+	// 300-byte r3 + maxValueBytes=1024 guarantees every single header/body byte flip in r2
+	// either fails length bounds or stays within file bounds and fails CRC32C.
+	let padSb = StringBuilder.WithCapacity(300)
+	var pi: I64 = 0
+	for pi < 300 {
+		padSb.Append("z")
+		pi += 1
+	}
+	let r3 = KvAdvRec(0u8, "gamma", padSb.Build())
+	let trailer = EncodeTrailer()
+	let fileBytes = KvAdvConcat(KvAdvConcat(KvAdvConcat(r1, r2), r3), trailer)
+	let p = KvAdvPath(t, "bitflip_all.kv")
+	let opts = KvOptions.New(4096, 1024)
+
+	// Flip a bit at EVERY byte index inside middle record r2 (magic, CRC, flags, keyLen, valLen, key, value).
+	var off: I64 = 0
+	for off < r2.Len() {
+		let mut = List[U8].WithCapacity(fileBytes.Len())
+		mut.AppendSlice(fileBytes.AsSlice())
+		let pos = r1.Len() + off
+		mut[pos] = mut[pos] ^ 0x01u8
+		KvAdvWrite(t, p, mut, "write bitflip r2 off " + off.ToString())
+		let err = KvAdvErr(t, OpenWith(p, opts), "Open bitflip r2 off " + off.ToString())
+		t.Equal(err.kind, KvErrorKind.Corrupt, "bitflip r2 byte " + off.ToString() + " fails closed as Corrupt")
+		t.Equal(KvAdvSize(t, p, "size unchanged"), mut.Len(), "corrupt file untouched at off " + off.ToString())
+		off += 1
+	}
+
+	// Flip reserved flag bit (0x02) on r2.
+	let mutFlags = List[U8].WithCapacity(fileBytes.Len())
+	mutFlags.AppendSlice(fileBytes.AsSlice())
+	mutFlags[r1.Len() + 6] = mutFlags[r1.Len() + 6] | 0x02u8
+	KvAdvWrite(t, p, mutFlags, "write reserved flag bit")
+	let eFlags = KvAdvErr(t, OpenWith(p, opts), "Open reserved flag bit")
+	t.Equal(eFlags.kind, KvErrorKind.Corrupt, "reserved flag bit fails closed")
+
+	// Flip CRC byte in trailing compaction sentinel.
+	let mutTrailer = List[U8].WithCapacity(fileBytes.Len())
+	mutTrailer.AppendSlice(fileBytes.AsSlice())
+	let trailerCrcPos = r1.Len() + r2.Len() + r3.Len() + 3
+	mutTrailer[trailerCrcPos] = mutTrailer[trailerCrcPos] ^ 0x80u8
+	KvAdvWrite(t, p, mutTrailer, "write corrupt trailer crc")
+	let eTrailer = KvAdvErr(t, OpenWith(p, opts), "Open corrupt trailer crc")
+	t.Equal(eTrailer.kind, KvErrorKind.Corrupt, "corrupt trailer CRC fails closed")
+}
+
+@Test
+fun TestAdversarialCompactionOverwriteTombstoneScanDurability(t: ^testing.Test) {
+	let p = KvAdvPath(t, "compact_lifecycle.kv")
+	let s1 = KvAdvOk(t, Open(p), "Open s1")
+	KvAdvPut(t, s1, "a:1", "old-1")
+	KvAdvPut(t, s1, "a:2", "keep-2")
+	KvAdvPut(t, s1, "a:3", "delete-3")
+	KvAdvPut(t, s1, "b:1", "reinsert-old")
+	KvAdvPut(t, s1, "a:1", "new-1")
+	KvAdvDel(t, s1, "a:3")
+	KvAdvDel(t, s1, "b:1")
+	KvAdvPut(t, s1, "b:1", "reinsert-new")
+	KvAdvPut(t, s1, "empty", "")
+	KvAdvOk(t, s1.Sync(), "Sync before stat")
+	let sizeBefore = KvAdvSize(t, p, "size before compact")
+	KvAdvOk(t, s1.Compact(), "Compact 1")
+	let sizeAfter = KvAdvSize(t, p, "size after compact")
+	t.Assert(
+		sizeAfter < sizeBefore,
+		"compaction shrinks file: before=" + sizeBefore.ToString() + " after=" + sizeAfter.ToString(),
+	)
+	s1.Close()
+
+	// Reopen and verify exact surviving keys, tombstones, empty value, and sorted scans.
+	let s2 = KvAdvOk(t, Open(p), "Reopen s2")
+	t.Equal(KvAdvOk(t, s2.Count(), "count s2"), 4, "4 live keys after compact + reopen")
+	t.Equal(KvAdvGetString(t, s2, "a:1"), "new-1", "a:1 overwritten value persisted")
+	t.Equal(KvAdvGetString(t, s2, "a:2"), "keep-2", "a:2 persisted")
+	t.Assert(!(s2.Has("a:3").Ok() ?? true), "a:3 tombstone did not resurrect")
+	t.Equal(KvAdvGetString(t, s2, "b:1"), "reinsert-new", "b:1 re-inserted after delete persisted")
+	t.Equal(KvAdvGetString(t, s2, "empty"), "", "empty value persisted")
+	let pref = KvAdvOk(t, s2.KeysWithPrefix("a:"), "prefix a:")
+	t.Equal(pref.Len(), 2, "prefix a: count")
+	t.Equal(pref[0], "a:1", "prefix sorted 0")
+	t.Equal(pref[1], "a:2", "prefix sorted 1")
+	let rng = KvAdvOk(t, s2.ScanRange("a:2", "e"), "range [a:2, e)")
+	t.Equal(rng.Len(), 2, "range count")
+	t.Equal(rng[0], "a:2", "range sorted 0")
+	t.Equal(rng[1], "b:1", "range sorted 1")
+
+	// Mutate post-compaction, reopen, compact again, and reopen to verify multi-generation durability.
+	KvAdvPut(t, s2, "a:2", "updated-2")
+	KvAdvDel(t, s2, "a:1")
+	KvAdvPut(t, s2, "c:1", "added-post-compact")
+	s2.Close()
+
+	let s3 = KvAdvOk(t, Open(p), "Reopen s3")
+	t.Assert(!(s3.Has("a:1").Ok() ?? true), "post-compact delete persisted")
+	t.Equal(KvAdvGetString(t, s3, "a:2"), "updated-2", "post-compact overwrite persisted")
+	t.Equal(KvAdvGetString(t, s3, "c:1"), "added-post-compact", "post-compact insert persisted")
+	KvAdvOk(t, s3.Compact(), "Compact 2")
+	s3.Close()
+
+	let s4 = KvAdvOk(t, Open(p), "Reopen s4")
+	t.Equal(KvAdvOk(t, s4.Count(), "count s4"), 4, "4 live keys after second compact")
+	t.Assert(!(s4.Has("a:1").Ok() ?? true), "a:1 gone after second compact")
+	t.Equal(KvAdvGetString(t, s4, "a:2"), "updated-2", "a:2 intact after second compact")
+	t.Equal(KvAdvGetString(t, s4, "b:1"), "reinsert-new", "b:1 intact after second compact")
+	t.Equal(KvAdvGetString(t, s4, "c:1"), "added-post-compact", "c:1 intact after second compact")
+	t.Equal(KvAdvGetString(t, s4, "empty"), "", "empty value intact after second compact")
+	s4.Close()
 }
