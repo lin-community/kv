@@ -81,9 +81,10 @@ pub fun EncodeRecordAppendInto(out: List[U8], flags: U8, key: Slice[U8], value: 
 	let v32 = valLen as U32
 	// Write 15-byte header in a single fixed pass, then bulk-append key and value.
 	fixed (out) {
-		// SAFETY: `out.Reserve(total)` guarantees at least `total >= HEADER_SIZE (15)` additional
-		// bytes of capacity beyond `start`; `SetLen(start + HEADER_SIZE)` exposes `start..start+15`
-		// which are all initialized immediately below.
+		// SAFETY: `out` is pinned by `fixed (out)` for this block; `out.Reserve(total)` guarantees
+		// `cap(out) >= start + total >= start + HEADER_SIZE (15)`. `SetLen(start + HEADER_SIZE)`
+		// stays within capacity, and all 15 bytes `p[0..15]` at `out.AsPtr() + start` are initialized
+		// before exiting the block.
 		unsafe {
 			out.SetLen(start + HEADER_SIZE)
 			let p = out.AsPtr() + start
@@ -113,7 +114,8 @@ pub fun EncodeRecordAppendInto(out: List[U8], flags: U8, key: Slice[U8], value: 
 	let encoded = out.AsSlice()
 	let crc = Crc32c(encoded[start + 6..start + total])
 	fixed (out) {
-		// SAFETY: `out.Len() == start + total >= start + 15`; indices `start+2..start+6` are in-bounds.
+		// SAFETY: `out` is pinned by `fixed (out)` for this block; `out.Len() == start + total >= start + HEADER_SIZE (15)`,
+		// so `p = out.AsPtr() + start` points within initialized backing storage and writes to `p[2..6]` are in-bounds.
 		unsafe {
 			let p = out.AsPtr() + start
 			p[2] = (crc & 0xFFu32) as U8

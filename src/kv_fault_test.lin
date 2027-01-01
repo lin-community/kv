@@ -1,0 +1,424 @@
+//! Crash-recovery fault-injection tests (truncated tails across buffer and large-record
+//! boundaries, corrupt CRC32C records/trailers, crashes around compaction Sync/Rename swap,
+//! and concurrent reader/writer/batch/compaction stress under `--race`).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS && BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.path
+import std.testing
+import std.time
+
+fun KvFaultPath(t: ^testing.Test, name: String) -> String {
+	let root = t.TempDir()
+	path.Path.New(root).Join(name + "-" + time.NowNanos().ToString()).ToString()
+}
+
+fun KvFaultOk[T](t: ^testing.Test, r: T ! KvError, label: String) -> T {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": " + e.ToString())
+			panic "unreachable"
+		}
+	}
+}
+
+fun KvFaultErr[T](t: ^testing.Test, r: T ! KvError, label: String) -> KvError {
+	match r {
+		.Ok(_) => {
+			t.Fail(label + ": expected error but got Ok")
+			panic "unreachable"
+		}
+		.Err(e) => e
+	}
+}
+
+fun KvFaultPatternBytes(size: I64, seed: U8) -> List[U8] {
+	let out = List[U8].WithCapacity(size)
+	var i: I64 = 0
+	for i < size {
+		out.Push(((seed as I64 + i * 31) % 251) as U8)
+		i += 1
+	}
+	out
+}
+
+fun KvFaultBytesEq(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun KvFaultWriteAll(t: ^testing.Test, p: String, data: Slice[U8], label: String) {
+	match fs.WriteBytes(p, data) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail(label + ": " + e.ToString())
+	}
+}
+
+fun KvFaultReadAll(t: ^testing.Test, p: String, label: String) -> List[U8] {
+	match fs.ReadBytes(p) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(label + ": " + e.ToString())
+			[]
+		}
+	}
+}
+
+@Test
+fun TestFaultTruncatedTailAcrossBufferAndLargeRecordBoundaries(t: ^testing.Test) {
+	let p = KvFaultPath(t, "trunc_64k.kv")
+	let store = KvFaultOk(t, Open(p), "Open initial")
+
+	// Fill > 64 KiB (SCAN_BUF_SIZE) of valid records so RefillScanBuf shifts unread tail bytes.
+	let payload2k = KvFaultPatternBytes(2048, 17u8)
+	var i: I64 = 0
+	for i < 40 {
+		KvFaultOk(t, store.Put("chunk:" + i.ToString(), payload2k.AsSlice()), "Put chunk")
+		i += 1
+	}
+	// Also commit one valid > 64 KiB record to exercise the large-record scanner path.
+	let largeGood = KvFaultPatternBytes(80_000, 53u8)
+	KvFaultOk(t, store.Put("large:ok", largeGood.AsSlice()), "Put large:ok")
+	KvFaultOk(t, store.Sync(), "Sync")
+	store.Close()
+
+	let validBytes = KvFaultReadAll(t, p, "read valid prefix")
+	let validLen = validBytes.Len()
+
+	// Case 1: Append a torn > 64 KiB record (header complete, body truncated at 70 KiB < 90 KiB).
+	let tornLargeVal = KvFaultPatternBytes(90_000, 91u8)
+	let tornLargeRec = EncodeRecord(0u8, "large:torn".Bytes(), tornLargeVal.AsSlice())
+	let brokenLarge = List[U8].WithCapacity(validLen + 70_000)
+	brokenLarge.AppendSlice(validBytes.AsSlice())
+	brokenLarge.AppendSlice(tornLargeRec.AsSlice()[0..70_000])
+	KvFaultWriteAll(t, p, brokenLarge.AsSlice(), "write torn large record")
+
+	let rec1 = KvFaultOk(t, Open(p), "Open after torn large tail")
+	t.Equal(KvFaultOk(t, rec1.Count(), "count after torn large"), 41, "all 41 committed records preserved")
+	t.Assert(!KvFaultOk(t, rec1.Has("large:torn"), "has torn large"), "torn large record discarded")
+	let gotLarge = match KvFaultOk(t, rec1.Get("large:ok"), "get large:ok") {
+		.Some(b) => b
+		.None => {
+			t.Fail("large:ok missing after recovery")
+			List[U8].New()
+		}
+	}
+	t.Assert(KvFaultBytesEq(gotLarge.AsSlice(), largeGood.AsSlice()), "large:ok payload exact")
+	rec1.Close()
+
+	let afterLen = KvFaultReadAll(t, p, "read truncated file").Len()
+	t.Equal(afterLen, validLen, "file truncated back to exact valid prefix")
+	t.Assert(!fs.Exists(p + ".trunc.tmp"), "no leftover .trunc.tmp")
+
+	// Case 2: Torn coalesced PutBatch where first 2 records are intact and 3rd is cut mid-body.
+	let b0 = EncodeRecord(0u8, "batch:0".Bytes(), b"alpha")
+	let b1 = EncodeRecord(0u8, "batch:1".Bytes(), b"beta")
+	let b2 = EncodeRecord(0u8, "batch:2".Bytes(), b"gamma-truncated-payload")
+	let brokenBatch = List[U8].WithCapacity(validLen + b0.Len() + b1.Len() + HEADER_SIZE + 5)
+	brokenBatch.AppendSlice(validBytes.AsSlice())
+	brokenBatch.AppendSlice(b0.AsSlice())
+	brokenBatch.AppendSlice(b1.AsSlice())
+	brokenBatch.AppendSlice(b2.AsSlice()[0..HEADER_SIZE + 5])
+	KvFaultWriteAll(t, p, brokenBatch.AsSlice(), "write torn batch tail")
+
+	let rec2 = KvFaultOk(t, Open(p), "Open after torn batch")
+	t.Equal(KvFaultOk(t, rec2.Count(), "count after torn batch"), 43, "41 base + 2 intact batch records")
+	t.Assert(KvFaultOk(t, rec2.Has("batch:0"), "has batch:0"), "batch:0 recovered")
+	t.Assert(KvFaultOk(t, rec2.Has("batch:1"), "has batch:1"), "batch:1 recovered")
+	t.Assert(!KvFaultOk(t, rec2.Has("batch:2"), "has batch:2"), "torn batch:2 discarded")
+	// Verify post-recovery append + compact + reopen succeeds cleanly.
+	KvFaultOk(t, rec2.PutString("post:recover", "ok"), "Put post:recover")
+	KvFaultOk(t, rec2.Compact(), "Compact post recovery")
+	rec2.Close()
+
+	let rec3 = KvFaultOk(t, Open(p), "Open after post-recovery compact")
+	t.Equal(KvFaultOk(t, rec3.Count(), "final count"), 44, "all 44 live keys survive compact")
+	rec3.Close()
+}
+
+@Test
+fun TestFaultCorruptCrc32cRecordsLargeRecordAndTrailer(t: ^testing.Test) {
+	let p = KvFaultPath(t, "corrupt_crc.kv")
+	let store = KvFaultOk(t, Open(p), "Open")
+	KvFaultOk(t, store.PutString("k1", "value-one"), "Put k1")
+	let largePayload = KvFaultPatternBytes(72_000, 33u8)
+	KvFaultOk(t, store.Put("k:large", largePayload.AsSlice()), "Put k:large")
+	KvFaultOk(t, store.PutString("k2", "value-two"), "Put k2")
+	KvFaultOk(t, store.Delete("k2"), "Delete k2")
+	KvFaultOk(t, store.Compact(), "Compact to emit trailer")
+	store.Close()
+
+	let clean = KvFaultReadAll(t, p, "read clean compacted log")
+	let cleanLen = clean.Len()
+
+	// 1. Corrupt 1 bit inside the large record (> 64 KiB) body -> VerifyRecordCrc catches it.
+	let badLarge = List[U8].WithCapacity(cleanLen)
+	badLarge.AppendSlice(clean.AsSlice())
+	let midLargeOff = cleanLen / 2
+	badLarge[midLargeOff] = badLarge[midLargeOff] ^ 0x40u8
+	KvFaultWriteAll(t, p, badLarge.AsSlice(), "write corrupt large body")
+	let e1 = KvFaultErr(t, Open(p), "Open corrupt large record")
+	t.Equal(e1.kind, KvErrorKind.Corrupt, "large record CRC mismatch returns Corrupt")
+	t.Equal(KvFaultReadAll(t, p, "check untouched").Len(), cleanLen, "corrupt file untouched")
+
+	// 2. Corrupt 1 bit in the 15-byte compaction trailer CRC at the end of the file.
+	let badTrailer = List[U8].WithCapacity(cleanLen)
+	badTrailer.AppendSlice(clean.AsSlice())
+	let trailerCrcByte = cleanLen - HEADER_SIZE + 2
+	badTrailer[trailerCrcByte] = badTrailer[trailerCrcByte] ^ 0x01u8
+	KvFaultWriteAll(t, p, badTrailer.AsSlice(), "write corrupt trailer")
+	let e2 = KvFaultErr(t, Open(p), "Open corrupt trailer")
+	t.Equal(e2.kind, KvErrorKind.Corrupt, "corrupt trailer CRC returns Corrupt")
+
+	// 3. Corrupt 1 bit in a tombstone record's key byte.
+	let rLive = EncodeRecord(0u8, "alive".Bytes(), b"123")
+	let rTomb = EncodeTombstone("alive".Bytes())
+	let badTomb = List[U8].WithCapacity(rLive.Len() + rTomb.Len())
+	badTomb.AppendSlice(rLive.AsSlice())
+	badTomb.AppendSlice(rTomb.AsSlice())
+	let tombKeyByte = rLive.Len() + HEADER_SIZE
+	badTomb[tombKeyByte] = badTomb[tombKeyByte] ^ 0x80u8
+	KvFaultWriteAll(t, p, badTomb.AsSlice(), "write corrupt tombstone")
+	let e3 = KvFaultErr(t, Open(p), "Open corrupt tombstone")
+	t.Equal(e3.kind, KvErrorKind.Corrupt, "corrupt tombstone CRC returns Corrupt")
+}
+
+@Test
+fun TestFaultCrashDuringCompactionSyncRenameSwap(t: ^testing.Test) {
+	let p = KvFaultPath(t, "compact_crash.kv")
+	let compactTmp = p + ".compact.tmp"
+	let truncTmp = p + ".trunc.tmp"
+
+	let store = KvFaultOk(t, Open(p), "Open")
+	var i: I64 = 0
+	for i < 20 {
+		KvFaultOk(t, store.PutString("k" + i.ToString(), "v1-" + i.ToString()), "Put v1")
+		KvFaultOk(t, store.PutString("k" + i.ToString(), "v2-" + i.ToString()), "Overwrite v2")
+		i += 1
+	}
+	KvFaultOk(t, store.Delete("k0"), "Delete k0")
+	KvFaultOk(t, store.Delete("k1"), "Delete k1")
+	KvFaultOk(t, store.Sync(), "Sync")
+	store.Close()
+
+	// Scenario A: Crash mid-compaction before Rename (partial/corrupt `.compact.tmp` left behind).
+	KvFaultWriteAll(t, compactTmp, b"KV\x00\x00\x00\x00partial-compact-crash", "plant orphan compact.tmp")
+	let afterCrashA = KvFaultOk(t, Open(p), "Open with orphan compact.tmp")
+	t.Equal(KvFaultOk(t, afterCrashA.Count(), "count after pre-rename crash"), 18, "all 18 live keys intact")
+	t.Assert(!KvFaultOk(t, afterCrashA.Has("k0"), "k0 deleted"), "k0 stays deleted")
+	// Running Compact must overwrite the stale .compact.tmp, sync, swap, and leave no temp file.
+	KvFaultOk(t, afterCrashA.Compact(), "Compact overwrites stale .compact.tmp")
+	t.Assert(!fs.Exists(compactTmp), ".compact.tmp cleaned after successful swap")
+
+	// Scenario B: Inject compaction failure during temp-file creation (directory blocks `.compact.tmp`).
+	match fs.EnsureDir(compactTmp) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("EnsureDir blocker failed: " + e.ToString())
+	}
+	let compErr = KvFaultErr(t, afterCrashA.Compact(), "Compact blocked by dir at .compact.tmp")
+	t.Equal(compErr.kind, KvErrorKind.Io, "blocked compact returns Io error")
+	t.Assert(!afterCrashA.IsClosed(), "store stays open after failed compact")
+	// Store must still serve existing reads and accept writes cleanly!
+	let gotK5 = match KvFaultOk(t, afterCrashA.Get("k5"), "Get k5 after failed compact") {
+		.Some(b) => String.FromBytes(b.AsSlice())
+		.None => ""
+	}
+	t.Equal(gotK5, "v2-5", "existing key intact after failed compact")
+	KvFaultOk(t, afterCrashA.PutString("post_fail", "still-healthy"), "Put after failed compact")
+	// Remove blocker directory and verify subsequent Compact succeeds cleanly.
+	match fs.RemoveAll(compactTmp) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("RemoveAll blocker dir failed: " + e.ToString())
+	}
+	KvFaultOk(t, afterCrashA.Compact(), "Compact succeeds once blocker cleared")
+	t.Assert(!fs.Exists(compactTmp), "no leftover .compact.tmp")
+	afterCrashA.Close()
+
+	// Scenario C: Post-rename crash recovery + orphan `.trunc.tmp` with torn tail on primary.
+	let compactedBytes = KvFaultReadAll(t, p, "read compacted primary")
+	KvFaultWriteAll(t, truncTmp, b"stale-trunc-garbage", "plant orphan trunc.tmp")
+	let tornTail = EncodeRecord(0u8, "late:torn".Bytes(), b"1234567890")
+	let withTorn = List[U8].WithCapacity(compactedBytes.Len() + 10)
+	withTorn.AppendSlice(compactedBytes.AsSlice())
+	withTorn.AppendSlice(tornTail.AsSlice()[0..10])
+	KvFaultWriteAll(t, p, withTorn.AsSlice(), "append torn tail after compacted trailer")
+
+	let recovered = KvFaultOk(t, Open(p), "Open recovers over stale .trunc.tmp")
+	t.Assert(!fs.Exists(truncTmp), ".trunc.tmp cleaned after swap")
+	t.Equal(KvFaultOk(t, recovered.Count(), "recovered count"), 19, "18 compacted + post_fail survive")
+	let gotPost = match KvFaultOk(t, recovered.Get("post_fail"), "Get post_fail") {
+		.Some(b) => String.FromBytes(b.AsSlice())
+		.None => ""
+	}
+	t.Equal(gotPost, "still-healthy", "post_fail value preserved across compact and trunc recovery")
+	recovered.Close()
+}
+
+@Test
+fun TestFaultConcurrentReadersWritersBatchAndCompactRace(t: ^testing.Test) {
+	let p = KvFaultPath(t, "fault_race.kv")
+	let store = KvFaultOk(t, Open(p), "Open race store")
+
+	// Seed baseline keys so readers always observe valid data immediately.
+	var seed: I64 = 0
+	for seed < 16 {
+		KvFaultOk(t, store.PutString("seed:" + seed.ToString(), "init-" + seed.ToString()), "seed Put")
+		seed += 1
+	}
+
+	let tasks: List[Task[I64]] = []
+	// 3 writer goroutines exercising Put, PutStringBatch, and DeleteBatch.
+	var w: I64 = 0
+	for w < 3 {
+		let wid = w
+		let st = store
+		tasks.Push(spawn {
+			var ok = true
+			var step: I64 = 0
+			for step < 80 {
+				let batch: List[KvStringEntry] = [
+					KvStringEntry.New(
+						"rw:" + wid.ToString() + ":a",
+						"v-" + step.ToString(),
+					),
+					KvStringEntry.New(
+						"rw:" + wid.ToString() + ":b",
+						"v-" + step.ToString(),
+					),
+					KvStringEntry.New(
+						"rw:" + wid.ToString() + ":tmp",
+						"t-" + step.ToString(),
+					),
+				]
+				match st.PutStringBatch(batch.AsSlice()) {
+					.Ok(_) => .()
+					.Err(_) => {
+						ok = false
+					}
+				}
+				if step % 4 == 0 {
+					let delKeys: List[String] = ["rw:" + wid.ToString() + ":tmp"]
+					match st.DeleteBatch(delKeys.AsSlice()) {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				step += 1
+			}
+			if ok { 1 } else { 0 }
+		})
+		w += 1
+	}
+
+	// 4 reader goroutines exercising GetInto, KeysWithPrefixInto, ScanRangeInto, ForEachPrefix.
+	var r: I64 = 0
+	for r < 4 {
+		let st = store
+		tasks.Push(spawn {
+			var ok = true
+			let valBuf = List[U8].WithCapacity(64)
+			let keyBuf = List[String].WithCapacity(64)
+			var step: I64 = 0
+			for step < 80 {
+				match st.GetInto("seed:" + (step % 16).ToString(), valBuf) {
+					.Ok(hit) => {
+						if !hit {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match st.KeysWithPrefixInto("rw:", keyBuf) {
+					.Ok(_) => .()
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match st.ScanRangeInto("rw:0:", "rw:3:", keyBuf) {
+					.Ok(_) => .()
+					.Err(_) => {
+						ok = false
+					}
+				}
+				if step % 10 == 0 {
+					let fe = st.ForEachPrefix(b"seed:", valBuf) { k, v =>
+						_ = k
+						_ = v
+						true
+					}
+					match fe {
+						.Ok(_) => .()
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				step += 1
+			}
+			if ok { 1 } else { 0 }
+		})
+		r += 1
+	}
+
+	// 1 background compactor + syncer goroutine.
+	let compSt = store
+	tasks.Push(spawn {
+		var ok = true
+		var step: I64 = 0
+		for step < 12 {
+			match compSt.Compact() {
+				.Ok(_) => .()
+				.Err(_) => {
+					ok = false
+				}
+			}
+			match compSt.Sync() {
+				.Ok(_) => .()
+				.Err(_) => {
+					ok = false
+				}
+			}
+			step += 1
+		}
+		if ok { 1 } else { 0 }
+	})
+
+	var passed: I64 = 0
+	for task in tasks {
+		passed += task.Join()
+	}
+	t.Equal(passed, 8, "all 8 concurrent reader/writer/batch/compact workers succeeded")
+
+	// Verify final state persists identically across Close + Reopen.
+	let countBefore = KvFaultOk(t, store.Count(), "Count before close")
+	t.Assert(countBefore >= 22, "16 seed + 6 persistent writer keys live")
+	store.Close()
+
+	let reopened = KvFaultOk(t, Open(p), "Reopen after race stress")
+	t.Equal(KvFaultOk(t, reopened.Count(), "Count after reopen"), countBefore, "reopen count matches")
+	var s: I64 = 0
+	for s < 16 {
+		let got = match KvFaultOk(t, reopened.Get("seed:" + s.ToString()), "Get seed after reopen") {
+			.Some(b) => String.FromBytes(b.AsSlice())
+			.None => ""
+		}
+		t.Equal(got, "init-" + s.ToString(), "seed value intact after concurrent race")
+		s += 1
+	}
+	reopened.Close()
+}

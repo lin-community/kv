@@ -1,0 +1,338 @@
+//! Low-level file I/O helpers, streaming crash-recovery log scanner, and atomic
+//! prefix truncation rewrite for `kv`.
+
+@file:When(BuildTarget.HAS_FS)
+
+import std.fs
+import std.io
+
+const SCAN_BUF_SIZE: I64 = 65536
+
+struct ScanResult {
+	pub index: Map[String, RecordPos]
+	pub endOffset: I64
+	pub needsTruncate: Bool
+}
+
+fun WrapIo(what: String, e: io.IoError) -> KvError {
+	KvError.New(.Io, what + ": " + e.ToString())
+}
+
+fun CloseFileQuiet(file: fs.File) {
+	var copy = file
+	copy.Close()
+}
+
+/// Appends up to `want` bytes from `file` into `buf`, returning bytes actually read.
+/// Returns fewer than `want` only at EOF.
+fun ReadUpTo(var file: fs.File, buf: List[U8], want: I64) -> I64 ! KvError {
+	var got: I64 = 0
+	for got < want {
+		let need = want - got
+		let n = match file.Read(buf, need) {
+			.Ok(n) => n
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(WrapIo("read failed", e))
+			}
+		}
+		if n <= 0 {
+			break
+		}
+		got += n
+	}
+	.Ok(got)
+}
+
+fun WriteAllFile(var file: fs.File, data: Slice[U8]) -> Unit ! KvError {
+	var written: I64 = 0
+	let total = data.Len()
+	for written < total {
+		let n = match file.Write(data[written..total]) {
+			.Ok(n) => n
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(WrapIo("write failed", e))
+			}
+		}
+		if n <= 0 {
+			return .Err(KvError.New(.Io, "short write while appending record"))
+		}
+		written += n
+	}
+	.Ok(.())
+}
+
+fun SeekFile(var file: fs.File, offset: I64) -> Unit ! KvError {
+	match file.Seek(.Start(offset)) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(WrapIo("seek failed", e))
+	}
+}
+
+fun OpenReadWrite(path: String) -> fs.File ! KvError {
+	if fs.Exists(path) {
+		match fs.File.OpenWith(path, .{ read: true; write: true }) {
+			.Ok(f) => .Ok(f)
+			.Err(e) => .Err(WrapIo("open failed", e))
+		}
+	} else {
+		// File.Create is write-only (`wb`); a new store needs read+write so `Get` can read.
+		match fs.File.OpenWith(path, .{
+			read: true
+			write: true
+			create: true
+			truncate: true
+		}) {
+			.Ok(f) => .Ok(f)
+			.Err(e) => .Err(WrapIo("create failed", e))
+		}
+	}
+}
+
+/// Shifts unread bytes `buf[pos..buf.Len()]` down to index 0 and refills up to `SCAN_BUF_SIZE`
+/// bytes from `file` so subsequent header/record parses remain contiguous in memory.
+fun RefillScanBuf(var file: fs.File, buf: List[U8], pos: I64, fileRem: I64) -> I64 ! KvError {
+	let curLen = buf.Len()
+	let rem = curLen - pos
+	if pos > 0 && rem > 0 {
+		// Copy unread tail down to index 0 (dst < src, forward copy is overlap-safe).
+		fixed (buf) {
+			// SAFETY: `buf` is pinned by `fixed (buf)` for this block; `pos > 0` and
+			// `rem == curLen - pos > 0` imply `0 <= i < rem < curLen <= cap(buf)` and
+			// `pos <= pos + i < curLen <= cap(buf)`. Forward copy with `i < pos + i` is
+			// overlap-safe, and `SetLen(rem)` shrinks length over initialized bytes.
+			unsafe {
+				let p = buf.AsPtr()
+				var i: I64 = 0
+				for i < rem {
+					p[i] = p[pos + i]
+					i += 1
+				}
+				buf.SetLen(rem)
+			}
+		}
+	} else if rem == 0 {
+		buf.Clear()
+	}
+	let space = SCAN_BUF_SIZE - buf.Len()
+	if space <= 0 || fileRem <= 0 {
+		return .Ok(0)
+	}
+	let want = if fileRem < space { fileRem } else { space }
+	ReadUpTo(var file, buf, want)
+}
+
+/// Scans the data log from offset 0 using a 64 KiB streaming read buffer, rebuilding the index.
+/// A truncated header or body at EOF marks `needsTruncate`; structural/CRC corruption returns `.Corrupt`.
+fun ScanExisting(var file: fs.File, maxKeyBytes: I64, maxValueBytes: I64) -> ScanResult ! KvError {
+	let index = Map[String, RecordPos].New()
+	// Measure `fileSize` upfront to bound header/body reads cleanly against EOF.
+	let fileSize = match file.Seek(.End(0)) {
+		.Ok(sz) => sz
+		.Err(e) => return .Err(WrapIo("seek failed", e))
+	}
+	if fileSize <= 0 {
+		try SeekFile(var file, 0)
+		return .Ok(ScanResult{ index: index; endOffset: 0; needsTruncate: false })
+	}
+	let buf = List[U8].WithCapacity(SCAN_BUF_SIZE)
+	let largeHdr = List[U8].WithCapacity(HEADER_SIZE)
+	let largeBody = List[U8].New()
+	try SeekFile(var file, 0)
+	var bufPos: I64 = 0
+	var fileReadOffset: I64 = 0
+	var offset: I64 = 0
+	var validEnd: I64 = 0
+	var needsTruncate = false
+	for offset < fileSize {
+		if buf.Len() - bufPos < HEADER_SIZE {
+			let added = try RefillScanBuf(var file, buf, bufPos, fileSize - fileReadOffset)
+			bufPos = 0
+			fileReadOffset += added
+		}
+		let availHdr = buf.Len() - bufPos
+		if availHdr == 0 {
+			break
+		}
+		if availHdr < HEADER_SIZE {
+			needsTruncate = true
+			break
+		}
+		let bufSlice0 = buf.AsSlice()
+		let headerSlice = bufSlice0[bufPos..bufPos + HEADER_SIZE]
+		let hdr = match DecodeHeader(headerSlice) {
+			.Ok(h) => h
+			.Err(e) => return .Err(e)
+		}
+		if hdr.keyLen > maxKeyBytes {
+			return .Err(KvError.New(
+				.Corrupt,
+				"record key length " + hdr.keyLen.ToString() + " exceeds limit at offset " + offset.ToString(),
+			))
+		}
+		if hdr.valLen > maxValueBytes {
+			return .Err(KvError.New(
+				.Corrupt,
+				"record value length " + hdr.valLen.ToString() + " exceeds limit at offset " + offset.ToString(),
+			))
+		}
+		if hdr.keyLen == 0 && hdr.valLen == 0 && IsTombstone(hdr.flags) {
+			if !VerifyRecordSliceCrc(headerSlice, hdr.crc) {
+				return .Err(KvError.New(.Corrupt, "trailer crc mismatch at offset " + offset.ToString()))
+			}
+			bufPos += HEADER_SIZE
+			offset += HEADER_SIZE
+			validEnd = offset
+			continue
+		}
+		if hdr.keyLen == 0 {
+			return .Err(KvError.New(.Corrupt, "record has empty key at offset " + offset.ToString()))
+		}
+		if IsTombstone(hdr.flags) && hdr.valLen != 0 {
+			return .Err(KvError.New(.Corrupt, "tombstone with non-empty value at offset " + offset.ToString()))
+		}
+		let bodyLen = hdr.keyLen + hdr.valLen
+		let bodyOffset = offset + HEADER_SIZE
+		if fileSize - bodyOffset < bodyLen {
+			needsTruncate = true
+			break
+		}
+		let recLen = HEADER_SIZE + bodyLen
+		if recLen <= SCAN_BUF_SIZE {
+			if buf.Len() - bufPos < recLen {
+				let added = try RefillScanBuf(var file, buf, bufPos, fileSize - fileReadOffset)
+				bufPos = 0
+				fileReadOffset += added
+			}
+			if buf.Len() - bufPos < recLen {
+				needsTruncate = true
+				break
+			}
+			let recSlice = buf.AsSlice()[bufPos..bufPos + recLen]
+			if !VerifyRecordSliceCrc(recSlice, hdr.crc) {
+				return .Err(KvError.New(.Corrupt, "crc mismatch at offset " + offset.ToString()))
+			}
+			let key = String.FromBytes(recSlice[HEADER_SIZE..HEADER_SIZE + hdr.keyLen])
+			if IsTombstone(hdr.flags) {
+				_ = index.Delete(key)
+			} else {
+				let valueOffset = offset + HEADER_SIZE + hdr.keyLen
+				index.Set(key, RecordPos{ offset: valueOffset; size: hdr.valLen })
+			}
+			bufPos += recLen
+			offset += recLen
+			validEnd = offset
+		} else {
+			largeHdr.Clear()
+			largeHdr.AppendSlice(headerSlice)
+			bufPos += HEADER_SIZE
+			largeBody.Clear()
+			largeBody.Reserve(bodyLen)
+			let bufferedBody = buf.Len() - bufPos
+			if bufferedBody > 0 {
+				let take = if bufferedBody < bodyLen {
+					bufferedBody
+				} else {
+					bodyLen
+				}
+				largeBody.AppendSlice(buf.AsSlice()[bufPos..bufPos + take])
+				bufPos += take
+			}
+			let needMore = bodyLen - largeBody.Len()
+			if needMore > 0 {
+				let got = try ReadUpTo(var file, largeBody, needMore)
+				fileReadOffset += got
+			}
+			if largeBody.Len() < bodyLen {
+				needsTruncate = true
+				break
+			}
+			let bodySlice = largeBody.AsSlice()
+			if !VerifyRecordCrc(largeHdr.AsSlice(), bodySlice, hdr.crc) {
+				return .Err(KvError.New(.Corrupt, "crc mismatch at offset " + offset.ToString()))
+			}
+			let key = String.FromBytes(bodySlice[0..hdr.keyLen])
+			if IsTombstone(hdr.flags) {
+				_ = index.Delete(key)
+			} else {
+				let valueOffset = offset + HEADER_SIZE + hdr.keyLen
+				index.Set(key, RecordPos{ offset: valueOffset; size: hdr.valLen })
+			}
+			offset += recLen
+			validEnd = offset
+		}
+	}
+	.Ok(ScanResult{ index: index; endOffset: validEnd; needsTruncate: needsTruncate })
+}
+
+/// Rewrites the valid prefix `[0..validEnd)` into a temp file, then atomically replaces `path`.
+fun RewritePrefix(path: String, validEnd: I64) -> Unit ! KvError {
+	let tmp = path + ".trunc.tmp"
+	var src = match fs.File.Open(path) {
+		.Ok(f) => f
+		.Err(e) => return .Err(WrapIo("open failed during truncation", e))
+	}
+	var dst = match fs.File.Create(tmp) {
+		.Ok(f) => f
+		.Err(e) => {
+			CloseFileQuiet(src)
+			return .Err(WrapIo("create temp failed during truncation", e))
+		}
+	}
+	let buf = List[U8].WithCapacity(65536)
+	var remaining = validEnd
+	for remaining > 0 {
+		buf.Clear()
+		let want = if remaining > 65536 { 65536 } else { remaining }
+		let n = match ReadUpTo(var src, buf, want) {
+			.Ok(n) => n
+			.Err(e) => {
+				CloseFileQuiet(src)
+				CloseFileQuiet(dst)
+				_ = fs.Remove(tmp)
+				return .Err(e)
+			}
+		}
+		if n == 0 {
+			CloseFileQuiet(src)
+			CloseFileQuiet(dst)
+			_ = fs.Remove(tmp)
+			return .Err(KvError.New(.Corrupt, "unexpected EOF while truncating log"))
+		}
+		let bufSlice = buf.AsSlice()
+		let chunk = bufSlice[0..n]
+		match WriteAllFile(var dst, chunk) {
+			.Ok(_) => .()
+			.Err(e) => {
+				CloseFileQuiet(src)
+				CloseFileQuiet(dst)
+				_ = fs.Remove(tmp)
+				return .Err(e)
+			}
+		}
+		remaining -= n
+	}
+	match dst.Sync() {
+		.Ok(_) => .()
+		.Err(e) => {
+			CloseFileQuiet(src)
+			CloseFileQuiet(dst)
+			_ = fs.Remove(tmp)
+			return .Err(WrapIo("sync temp failed during truncation", e))
+		}
+	}
+	CloseFileQuiet(src)
+	CloseFileQuiet(dst)
+	match fs.Rename(tmp, path) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => {
+			_ = fs.Remove(tmp)
+			.Err(WrapIo("rename failed during truncation", e))
+		}
+	}
+}

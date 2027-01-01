@@ -1,0 +1,287 @@
+//! Offset-sorted buffered online compaction with write-temp, fsync, and atomic rename swap.
+
+@file:When(BuildTarget.HAS_FS)
+
+import std.fs
+
+const COMPACT_BUF_SIZE: I64 = 65536
+
+/// In-place heapsort ordering `(keys[i], positions[i])` by `positions[i].offset` ascending.
+fun SortLiveByOffsetAsc(keys: List[String], positions: List[RecordPos]) {
+	let n = positions.Len()
+	if n <= 1 {
+		return
+	}
+	var start = n >> 1
+	for start > 0 {
+		start -= 1
+		var root = start
+		for true {
+			let left = (root << 1) + 1
+			if left >= n {
+				break
+			}
+			var swapIdx = root
+			if positions[swapIdx].offset < positions[left].offset {
+				swapIdx = left
+			}
+			let right = left + 1
+			if right < n && positions[swapIdx].offset < positions[right].offset {
+				swapIdx = right
+			}
+			if swapIdx == root {
+				break
+			}
+			let tk = keys[root]
+			keys.Set(root, keys[swapIdx])
+			keys.Set(swapIdx, tk)
+			let tp = positions[root]
+			positions.Set(root, positions[swapIdx])
+			positions.Set(swapIdx, tp)
+			root = swapIdx
+		}
+	}
+	var end = n - 1
+	for end > 0 {
+		let tk = keys[end]
+		keys.Set(end, keys[0])
+		keys.Set(0, tk)
+		let tp = positions[end]
+		positions.Set(end, positions[0])
+		positions.Set(0, tp)
+		var root: I64 = 0
+		for true {
+			let left = (root << 1) + 1
+			if left >= end {
+				break
+			}
+			var swapIdx = root
+			if positions[swapIdx].offset < positions[left].offset {
+				swapIdx = left
+			}
+			let right = left + 1
+			if right < end && positions[swapIdx].offset < positions[right].offset {
+				swapIdx = right
+			}
+			if swapIdx == root {
+				break
+			}
+			let tk2 = keys[root]
+			keys.Set(root, keys[swapIdx])
+			keys.Set(swapIdx, tk2)
+			let tp2 = positions[root]
+			positions.Set(root, positions[swapIdx])
+			positions.Set(swapIdx, tp2)
+			root = swapIdx
+		}
+		end -= 1
+	}
+}
+
+fun CompactLocked(st: ^KvState) -> Unit ! KvError {
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
+	if (*st).readOnly {
+		return .Err(KvError.New(.ReadOnly, "store was opened read-only"))
+	}
+	let path = (*st).path
+	let tmp = path + ".compact.tmp"
+	var dst = match fs.File.Create(tmp) {
+		.Ok(f) => f
+		.Err(e) => return .Err(WrapIo("create compact temp failed", e))
+	}
+	var src = (*st).file
+	(*st).filePos = -1
+	(*st).lastWasRead = false
+	let idx = (*st).index
+	let nLive = idx.Len()
+	let liveKeys = List[String].WithCapacity(nLive)
+	let livePos = List[RecordPos].WithCapacity(nLive)
+	for k, p in idx {
+		liveKeys.Push(k)
+		livePos.Push(p)
+	}
+	// Sort live entries by source offset ascending so reads are strictly sequential
+	// and served out of a 64 KiB read window with minimal seek/read syscalls.
+	SortLiveByOffsetAsc(liveKeys, livePos)
+
+	let newIndex = Map[String, RecordPos].New()
+	let srcBuf = List[U8].WithCapacity(COMPACT_BUF_SIZE)
+	let largeValBuf = List[U8].New()
+	let outBuf = (*st).writeBuf
+	outBuf.Clear()
+	outBuf.Reserve(COMPACT_BUF_SIZE)
+	var winStart: I64 = -1
+	var winEnd: I64 = -1
+	var srcFilePos: I64 = -1
+	var maxOutLen: I64 = 0
+	var newOffset: I64 = 0
+	var i: I64 = 0
+	for i < nLive {
+		let key = liveKeys[i]
+		let pos = livePos[i]
+		var valSlice: Slice[U8] = b""
+		if pos.size > 0 {
+			if winStart >= 0 && pos.offset >= winStart && pos.offset + pos.size <= winEnd {
+				let rel = pos.offset - winStart
+				valSlice = srcBuf.AsSlice()[rel..rel + pos.size]
+			} else if pos.size <= COMPACT_BUF_SIZE {
+				if srcFilePos != pos.offset {
+					match SeekFile(var src, pos.offset) {
+						.Ok(_) => {
+							srcFilePos = pos.offset
+						}
+						.Err(e) => {
+							CloseFileQuiet(dst)
+							_ = fs.Remove(tmp)
+							return .Err(e)
+						}
+					}
+				}
+				srcBuf.Clear()
+				let got = match ReadUpTo(var src, srcBuf, COMPACT_BUF_SIZE) {
+					.Ok(n) => n
+					.Err(e) => {
+						CloseFileQuiet(dst)
+						_ = fs.Remove(tmp)
+						return .Err(e)
+					}
+				}
+				if got < pos.size {
+					CloseFileQuiet(dst)
+					_ = fs.Remove(tmp)
+					return .Err(KvError.New(.Corrupt, "unexpected EOF reading value at offset " + pos.offset.ToString()))
+				}
+				winStart = pos.offset
+				winEnd = pos.offset + got
+				srcFilePos = winEnd
+				valSlice = srcBuf.AsSlice()[0..pos.size]
+			} else {
+				largeValBuf.Clear()
+				largeValBuf.Reserve(pos.size)
+				if srcFilePos != pos.offset {
+					match SeekFile(var src, pos.offset) {
+						.Ok(_) => {
+							srcFilePos = pos.offset
+						}
+						.Err(e) => {
+							CloseFileQuiet(dst)
+							_ = fs.Remove(tmp)
+							return .Err(e)
+						}
+					}
+				}
+				let got = match ReadUpTo(var src, largeValBuf, pos.size) {
+					.Ok(n) => n
+					.Err(e) => {
+						CloseFileQuiet(dst)
+						_ = fs.Remove(tmp)
+						return .Err(e)
+					}
+				}
+				if got != pos.size {
+					CloseFileQuiet(dst)
+					_ = fs.Remove(tmp)
+					return .Err(KvError.New(.Corrupt, "unexpected EOF reading value at offset " + pos.offset.ToString()))
+				}
+				srcFilePos = pos.offset + pos.size
+				valSlice = largeValBuf.AsSlice()
+			}
+		}
+		let keyBytes = key.Bytes()
+		let recLen = RecordSize(keyBytes.Len(), pos.size)
+		if outBuf.Len() > 0 && outBuf.Len() + recLen > COMPACT_BUF_SIZE {
+			match WriteAllFile(var dst, outBuf.AsSlice()) {
+				.Ok(_) => .()
+				.Err(e) => {
+					CloseFileQuiet(dst)
+					_ = fs.Remove(tmp)
+					return .Err(e)
+				}
+			}
+			outBuf.Clear()
+		}
+		EncodeRecordAppendInto(outBuf, 0u8, keyBytes, valSlice)
+		if outBuf.Len() > maxOutLen {
+			maxOutLen = outBuf.Len()
+		}
+		let valueOffset = newOffset + HEADER_SIZE + keyBytes.Len()
+		newIndex.Set(key, RecordPos{ offset: valueOffset; size: pos.size })
+		newOffset += recLen
+		i += 1
+	}
+	EncodeRecordAppendInto(outBuf, FLAG_TOMBSTONE, b"", b"")
+	newOffset += HEADER_SIZE
+	if outBuf.Len() > maxOutLen {
+		maxOutLen = outBuf.Len()
+	}
+	match WriteAllFile(var dst, outBuf.AsSlice()) {
+		.Ok(_) => .()
+		.Err(e) => {
+			CloseFileQuiet(dst)
+			_ = fs.Remove(tmp)
+			return .Err(e)
+		}
+	}
+	outBuf.Clear()
+	match dst.Sync() {
+		.Ok(_) => .()
+		.Err(e) => {
+			CloseFileQuiet(dst)
+			_ = fs.Remove(tmp)
+			return .Err(WrapIo("sync compact temp failed", e))
+		}
+	}
+	CloseFileQuiet(dst)
+	// Close handle before rename for Windows compatibility.
+	var old = (*st).file
+	old.Close()
+	match fs.Rename(tmp, path) {
+		.Ok(_) => .()
+		.Err(e) => {
+			_ = fs.Remove(tmp)
+			// Restore a usable handle on the original file.
+			match fs.File.OpenWith(path, .{ read: true; write: true }) {
+				.Ok(f) => {
+					(*st).file = f
+					var ff = (*st).file
+					_ = ff.Seek(.Start((*st).endOffset))
+					(*st).filePos = (*st).endOffset
+					(*st).lastWasRead = false
+				}
+				.Err(_) => {
+					(*st).closed = true
+					(*st).closedFlag.Store(true)
+				}
+			}
+			return .Err(WrapIo("rename compact temp failed", e))
+		}
+	}
+	var newFile = match fs.File.OpenWith(path, .{ read: true; write: true }) {
+		.Ok(f) => f
+		.Err(e) => {
+			(*st).closed = true
+			(*st).closedFlag.Store(true)
+			return .Err(WrapIo("reopen after compact failed", e))
+		}
+	}
+	match newFile.Seek(.Start(newOffset)) {
+		.Ok(_) => .()
+		.Err(e) => {
+			CloseFileQuiet(newFile)
+			(*st).closed = true
+			(*st).closedFlag.Store(true)
+			return .Err(WrapIo("seek after compact failed", e))
+		}
+	}
+	(*st).file = newFile
+	(*st).index = newIndex
+	(*st).endOffset = newOffset
+	(*st).filePos = newOffset
+	(*st).lastWasRead = false
+	if maxOutLen > MAX_RETAINED_WRITE_BUF {
+		(*st).writeBuf = List[U8].WithCapacity(4096)
+	}
+	.Ok(.())
+}

@@ -1,0 +1,177 @@
+//! Sorted prefix/range key scans and zero-value-allocation streaming prefix iteration for `kv`.
+
+@file:When(BuildTarget.HAS_FS)
+
+fun SortStringsAsc(items: List[String]) {
+	let n = items.Len()
+	if n <= 1 {
+		return
+	}
+	var start = n >> 1
+	for start > 0 {
+		start -= 1
+		var root = start
+		for true {
+			let left = (root << 1) + 1
+			if left >= n {
+				break
+			}
+			var swapIdx = root
+			if items[swapIdx] < items[left] {
+				swapIdx = left
+			}
+			let right = left + 1
+			if right < n && items[swapIdx] < items[right] {
+				swapIdx = right
+			}
+			if swapIdx == root {
+				break
+			}
+			let tmp = items[root]
+			items.Set(root, items[swapIdx])
+			items.Set(swapIdx, tmp)
+			root = swapIdx
+		}
+	}
+	var end = n - 1
+	for end > 0 {
+		let tmp = items[end]
+		items.Set(end, items[0])
+		items.Set(0, tmp)
+		var root: I64 = 0
+		for true {
+			let left = (root << 1) + 1
+			if left >= end {
+				break
+			}
+			var swapIdx = root
+			if items[swapIdx] < items[left] {
+				swapIdx = left
+			}
+			let right = left + 1
+			if right < end && items[swapIdx] < items[right] {
+				swapIdx = right
+			}
+			if swapIdx == root {
+				break
+			}
+			let t2 = items[root]
+			items.Set(root, items[swapIdx])
+			items.Set(swapIdx, t2)
+			root = swapIdx
+		}
+		end -= 1
+	}
+}
+
+fun ScanPrefixIntoLocked(st: ^KvState, prefix: Slice[U8], dst: List[String]) -> Unit ! KvError {
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
+	dst.Clear()
+	let idx = (*st).index
+	if prefix.Len() == 0 {
+		for k, _ in idx {
+			dst.Push(k)
+		}
+	} else {
+		for k, _ in idx {
+			if HasPrefixBytes(k.Bytes(), prefix) {
+				dst.Push(k)
+			}
+		}
+	}
+	SortStringsAsc(dst)
+	.Ok(.())
+}
+
+fun ScanRangeBytesIntoLocked(
+	st: ^KvState,
+	startKey: Slice[U8],
+	endKey: Slice[U8],
+	dst: List[String],
+) -> Unit ! KvError {
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
+	dst.Clear()
+	let hasStart = startKey.Len() > 0
+	let hasEnd = endKey.Len() > 0
+	if hasStart && hasEnd && CompareBytes(startKey, endKey) >= 0 {
+		return .Ok(.())
+	}
+	let idx = (*st).index
+	for k, _ in idx {
+		let kb = k.Bytes()
+		let geStart = !hasStart || CompareBytes(kb, startKey) >= 0
+		let ltEnd = !hasEnd || CompareBytes(kb, endKey) < 0
+		if geStart && ltEnd {
+			dst.Push(k)
+		}
+	}
+	SortStringsAsc(dst)
+	.Ok(.())
+}
+
+fun ForEachPrefixLocked(
+	st: ^KvState,
+	prefix: Slice[U8],
+	valBuf: List[U8],
+	visit: (String, Slice[U8]) -> Bool,
+) -> Unit ! KvError {
+	if (*st).closed {
+		return .Err(KvError.New(.Closed, "store is closed"))
+	}
+	let keys = List[String].New()
+	try ScanPrefixIntoLocked(st, prefix, keys)
+	let idx = (*st).index
+	var f = (*st).file
+	var i: I64 = 0
+	let n = keys.Len()
+	for i < n {
+		let key = keys[i]
+		let pos = match idx.Get(key) {
+			.Some(p) => p
+			.None => {
+				i += 1
+				continue
+			}
+		}
+		valBuf.Clear()
+		if pos.size > 0 {
+			valBuf.Reserve(pos.size)
+			if (*st).filePos != pos.offset || !(*st).lastWasRead {
+				match SeekFile(var f, pos.offset) {
+					.Ok(_) => {
+						(*st).filePos = pos.offset
+					}
+					.Err(e) => {
+						(*st).filePos = -1
+						(*st).lastWasRead = false
+						return .Err(e)
+					}
+				}
+			}
+			let got = match ReadUpTo(var f, valBuf, pos.size) {
+				.Ok(gotN) => gotN
+				.Err(e) => {
+					(*st).filePos = -1
+					(*st).lastWasRead = false
+					return .Err(e)
+				}
+			}
+			if got != pos.size {
+				(*st).filePos = -1
+				(*st).lastWasRead = false
+				return .Err(KvError.New(.Corrupt, "unexpected EOF reading value at offset " + pos.offset.ToString()))
+			}
+			(*st).filePos = pos.offset + pos.size
+			(*st).lastWasRead = true
+		}
+		if !visit(key, valBuf.AsSlice()) {
+			break
+		}
+		i += 1
+	}
+	.Ok(.())
+}
