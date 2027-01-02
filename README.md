@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Pure-Lin, zero-dependency embedded single-file persistent key-value store for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
-Bitcask-style append-only data log + write-ahead log recovery + in-memory hash index + online compaction + CRC32C checksums. Zero FFI, zero external dependencies, pure-Lin package boundary. Requires a filesystem-capable target (`@file:When(BuildTarget.HAS_FS)`) and Lin `>=0.22.0-rc.1`.
+Bitcask-style append-only data log + write-ahead log recovery + in-memory hash index + online compaction + CRC32C checksums. Zero FFI, zero external dependencies, pure-Lin package boundary. Requires a filesystem-capable target (`@file:When(BuildTarget.HAS_FS)`) and Lin `>=0.22.0`.
 
 ## Features
 
@@ -18,7 +18,7 @@ Bitcask-style append-only data log + write-ahead log recovery + in-memory hash i
 - **Coalesced batch writes & CRUD semantics**: `Put` / `PutString` reuse `writeBuf` via `EncodeRecordInto`; `PutBatch` / `PutStringBatch` / `DeleteBatch` validate every entry fail-closed before encoding all records with `EncodeRecordAppendInto` into a single coalesced `write(2)` syscall under one lock; `Delete` appends a tombstone (idempotent for absent keys); `Get` returns `?List[U8]`; `GetInto(key, dst)` reads directly into a caller-supplied buffer (`0 B/op`, `0 allocs/op`).
 - **Zero-alloc prefix & range scans**: `KeysWithPrefixInto`, `ScanPrefixInto(prefix: Slice[U8], dst)`, `ScanRangeInto`, `ScanRangeBytesInto`, and `ForEachPrefix` iterate the hash index directly without intermediate `Keys()` allocations and sort into caller-reused buffers (`0 B/op`, `0 allocs/op` once sized).
 - **Sequential-buffered online compaction & crash recovery**: `Open` scans the WAL through a 64 KiB streaming read buffer with single-pass `VerifyRecordSliceCrc`; `Compact()` sorts live entries by source offset ascending, serves reads from a 64 KiB sequential read window, coalesces encoded records into a 64 KiB write buffer, appends the 15-byte tombstone trailer sentinel, calls `Sync`, and atomically renames over the original file.
-- **Low-contention concurrency**: per-instance atomic fast-path benaphore (`core.atomic.I64` + `Channel[Bool]` slow-path) eliminates channel traffic on uncontended operations, while `IsClosed()` is a lock-free atomic load (`~3 ns`); `lin test --no-cache --race` passes with 8 concurrent workers mixing Put/PutBatch/GetInto/DeleteBatch/ScanPrefixInto/ForEachPrefix/Compact.
+- **Low-contention concurrency**: per-instance atomic fast-path benaphore (`core.atomic.I64` + `Channel[Unit]` slow-path wakeup semaphore) eliminates channel traffic on uncontended operations, while `IsClosed()` is a lock-free atomic load (`~3 ns`); `lin test --no-cache --race` and `--ubsan` pass with 8 concurrent workers mixing Put/PutBatch/GetInto/DeleteBatch/ScanPrefixInto/ForEachPrefix/Compact.
 - **Explicit lifecycle**: `Sync()` flushes/synchronizes via `std.fs.File.Sync`; `Close()` is explicit and idempotent. Operations after close return `.Closed`; mutations on a read-only instance return `.ReadOnly`.
 - **Structured errors**: `KvError { kind: KvErrorKind; message: String }` with `ToString()` always prefixed by `"kv: "`.
 - **Limits**: default `maxKeyBytes = 4096` (4 KiB) and `maxValueBytes = 16_777_216` (16 MiB), validated before allocation/copy; empty keys are rejected, empty values are supported.
@@ -27,10 +27,10 @@ Bitcask-style append-only data log + write-ahead log recovery + in-memory hash i
 
 ```toml
 [dependencies]
-"lin-community/kv" = "0.2.5"
+"lin-community/kv" = "0.2.8"
 ```
 
-Requires Lin `>=0.22.0-rc.1`.
+Requires Lin `>=0.22.0`.
 
 ```bash
 lin fetch .
@@ -173,7 +173,7 @@ Note: hardware CRC32C (`core.cpu.Crc32cSlice`) is gated by `core.cpu.Has(.Sse42)
 ## Known Limitations
 
 - **Single process / single instance**: no cross-process file locking; opening the same path through two `Kv` instances at once is unsupported and can corrupt the log.
-- **Single lock**: every operation (including `Get`) is serialized through one instance-level `Channel[Bool]` semaphore because readers share one file handle and index; concurrent reads do not scale across cores.
+- **Single lock**: every operation (including `Get`) is serialized through one instance-level benaphore (`core.atomic.I64` + `Channel[Unit]` wakeup semaphore) because readers share one file handle and index; concurrent reads do not scale across cores.
 - **Not a full database**: supports sorted key scans (`KeysWithPrefix`/`ScanRange`), but no multi-key transactions, batches, snapshots, secondary indexes, TTL/expiry, compression, or encryption.
 - **Value memory copy**: `Put`/`Compact` reuse an internal contiguous `writeBuf` via `EncodeRecordInto` (`15 + keyLen + valLen` bytes, bounded by `maxValueBytes`); `Get` returns a fresh `List[U8]`, while `GetInto` writes into a caller-supplied buffer.
 - **Recovery rewrite cost**: truncating a torn tail rewrites the valid prefix via a temp file + rename, requiring free disk space about the size of the valid log. There is no directory `fsync`; rename durability depends on the OS/filesystem.

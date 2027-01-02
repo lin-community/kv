@@ -102,10 +102,8 @@ fun RefillScanBuf(var file: fs.File, buf: List[U8], pos: I64, fileRem: I64) -> I
 	if pos > 0 && rem > 0 {
 		// Copy unread tail down to index 0 (dst < src, forward copy is overlap-safe).
 		fixed (buf) {
-			// SAFETY: `buf` is pinned by `fixed (buf)` for this block; `pos > 0` and
-			// `rem == curLen - pos > 0` imply `0 <= i < rem < curLen <= cap(buf)` and
-			// `pos <= pos + i < curLen <= cap(buf)`. Forward copy with `i < pos + i` is
-			// overlap-safe, and `SetLen(rem)` shrinks length over initialized bytes.
+			// SAFETY: `buf` is pinned; `pos > 0` and `rem == curLen - pos > 0` keep `0 <= i < rem < pos+i < curLen <= cap(buf)`.
+			// Forward copy (`i < pos + i`) is overlap-safe, and `SetLen(rem)` shrinks over initialized bytes.
 			unsafe {
 				let p = buf.AsPtr()
 				var i: I64 = 0

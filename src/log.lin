@@ -81,10 +81,8 @@ pub fun EncodeRecordAppendInto(out: List[U8], flags: U8, key: Slice[U8], value: 
 	let v32 = valLen as U32
 	// Write 15-byte header in a single fixed pass, then bulk-append key and value.
 	fixed (out) {
-		// SAFETY: `out` is pinned by `fixed (out)` for this block; `out.Reserve(total)` guarantees
-		// `cap(out) >= start + total >= start + HEADER_SIZE (15)`. `SetLen(start + HEADER_SIZE)`
-		// stays within capacity, and all 15 bytes `p[0..15]` at `out.AsPtr() + start` are initialized
-		// before exiting the block.
+		// SAFETY: `out` is pinned and `Reserve(total)` guarantees `cap >= start + HEADER_SIZE (15)`;
+		// all 15 bytes `p[0..15]` at `out.AsPtr() + start` are initialized before exiting.
 		unsafe {
 			out.SetLen(start + HEADER_SIZE)
 			let p = out.AsPtr() + start

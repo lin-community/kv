@@ -4,7 +4,7 @@
 
 纯 Lin、零依赖的嵌入式单文件持久化键值存储（[Lin](https://github.com/linlang-dev/lin) 语言）。
 
-采用 Bitcask 风格的追加式数据日志 + 预写日志崩溃恢复 + 内存哈希索引 + 在线压缩 + CRC32C 校验。零 FFI、零第三方依赖，保持纯 Lin 包边界。需要支持文件系统的目标（`@file:When(BuildTarget.HAS_FS)`）和 Lin `>=0.22.0-rc.1`。
+采用 Bitcask 风格的追加式数据日志 + 预写日志崩溃恢复 + 内存哈希索引 + 在线压缩 + CRC32C 校验。零 FFI、零第三方依赖，保持纯 Lin 包边界。需要支持文件系统的目标（`@file:When(BuildTarget.HAS_FS)`）和 Lin `>=0.22.0`。
 
 ## 特性
 
@@ -18,7 +18,7 @@
 - **合并批量写入与 CRUD 语义**：`Put` / `PutString` 通过 `EncodeRecordInto` 复用 `writeBuf`；`PutBatch` / `PutStringBatch` / `DeleteBatch` 先全量 fail-closed 校验所有条目，再经由 `EncodeRecordAppendInto` 合并编码为单次 `write(2)` 系统调用写入；`Delete` 追加 tombstone（幂等）；`Get` 返回 `?List[U8]`；`GetInto(key, dst)` 直接读入调用方缓冲区（`0 B/op`、`0 allocs/op`）。
 - **零分配前缀与区间扫描**：`KeysWithPrefixInto`、`ScanPrefixInto(prefix: Slice[U8], dst)`、`ScanRangeInto`、`ScanRangeBytesInto` 与 `ForEachPrefix` 直接遍历哈希索引（无中间 `Keys()` 列表分配），并原地排序写入调用方复用缓冲区（扩容稳定后 `0 B/op`、`0 allocs/op`）。
 - **顺序缓冲在线压缩与崩溃恢复**：`Open` 使用 64 KiB 流式读缓冲 + 单趟 `VerifyRecordSliceCrc` 扫描恢复；`Compact()` 将存活记录按源偏移升序排列，通过 64 KiB 顺序读窗口与 64 KiB 合并写缓冲重写至临时文件、追加 15 字节尾哨兵、`Sync` 后原子 `Rename` 替换。
-- **低竞争并发**：实例级原子快路径 benaphore（`core.atomic.I64` + `Channel[Bool]` 慢路径）消除无竞争路径上的通道开销，`IsClosed()` 为无锁原子读取（`~3 ns`）；8 协程并发混合 Put/PutBatch/GetInto/DeleteBatch/ScanPrefixInto/ForEachPrefix/Compact 通过 `lin test --no-cache --race`。
+- **低竞争并发**：实例级原子快路径 benaphore（`core.atomic.I64` + `Channel[Unit]` 慢路径唤醒信号量）消除无竞争路径上的通道开销，`IsClosed()` 为无锁原子读取（`~3 ns`）；8 协程并发混合 Put/PutBatch/GetInto/DeleteBatch/ScanPrefixInto/ForEachPrefix/Compact 通过 `lin test --no-cache --race` 与 `--ubsan`。
 - **显式生命周期**：`Sync()` 通过 `std.fs.File.Sync` 刷新/同步；`Close()` 显式且幂等。关闭后操作返回 `.Closed`；只读实例上的写操作返回 `.ReadOnly`。
 - **结构化错误**：`KvError { kind: KvErrorKind; message: String }`，`ToString()` 始终以 `"kv: "` 开头。
 - **安全上限**：默认 `maxKeyBytes = 4096`（4 KiB）、`maxValueBytes = 16_777_216`（16 MiB），在分配/拷贝之前校验；拒绝空 key，允许空 value。
@@ -27,10 +27,10 @@
 
 ```toml
 [dependencies]
-"lin-community/kv" = "0.2.5"
+"lin-community/kv" = "0.2.8"
 ```
 
-要求 Lin `>=0.22.0-rc.1`。
+要求 Lin `>=0.22.0`。
 
 ```bash
 lin fetch .
@@ -173,7 +173,7 @@ pub fun Main() -> I64 {
 ## 已知限制
 
 - **单进程/单实例**：没有跨进程文件锁；同一路径同时由两个 `Kv` 实例打开不受支持，可能损坏日志。
-- **单锁串行**：所有操作（包括 `Get`）通过实例级 `Channel[Bool]` 串行化，因为读操作共享同一文件句柄与索引；并发读无法跨核扩展。
+- **单锁串行**：所有操作（包括 `Get`）通过实例级 benaphore（`core.atomic.I64` + `Channel[Unit]` 唤醒信号量）串行化，因为读操作共享同一文件句柄与索引；并发读无法跨核扩展。
 - **非完整数据库**：已提供有序 key 扫描（`KeysWithPrefix`/`ScanRange`），但不支持多 key 事务、批处理、快照、二级索引、TTL/过期、压缩或加密。
 - **值内存拷贝**：`Put`/`Compact` 通过 `EncodeRecordInto` 复用内部连续 `writeBuf`（`15 + keyLen + valLen` 字节，受 `maxValueBytes` 限制）；`Get` 返回新的 `List[U8]`，`GetInto` 可写入调用方缓冲。
 - **恢复重写成本**：撕裂尾部截断通过临时文件 + rename 重写有效前缀，需要约等于有效日志大小的空闲磁盘空间；未做目录 `fsync`，rename 持久性取决于操作系统/文件系统。
