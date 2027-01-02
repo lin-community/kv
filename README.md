@@ -27,7 +27,7 @@ Bitcask-style append-only data log + write-ahead log recovery + in-memory hash i
 
 ```toml
 [dependencies]
-"lin-community/kv" = "0.2.8"
+"lin-community/kv" = "^0.2.9"
 ```
 
 Requires Lin `>=0.22.0`.
@@ -152,21 +152,21 @@ On `Open`/`OpenWith`, the store scans the log from offset 0 and rebuilds the ind
 
 ## Performance Benchmarks
 
-Measured on Apple M6 (`aarch64-macos`), Lin `0.22.0-rc.1`, `lin bench . --samples 5 --time 200ms` (and `--opt speed` harness for multi-record before/after comparisons between `0.2.4` and `0.2.5`):
+Measured on Apple Silicon (`aarch64-macos`), `Lin 0.22.0`, `lin bench --opt speed --time 100ms --samples 3 .`:
 
-| Benchmark | `0.2.4` Baseline | `0.2.5` After | Speedup | Throughput | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchGetMissing` (negative lookup + lock) | 127.5 ns | **58.1 ns** | **2.19×** | - | 0 B | 0 |
-| `BenchIsClosed` (lock-free atomic) | ~90 ns | **3.0 ns** | **~30×** | - | 0 B | 0 |
-| `BenchGetInto1KB` (zero-alloc read) | 985 ns | **770.6 ns** | **1.28×** | **1.24 GB/s** | 0 B | 0 |
-| `BenchGet1KB` | 1.1 µs | **1.0 µs** | 1.10× | 956.9 MB/s | 1.0 KB | 2 |
-| `BenchPutSmall64B` | 567.8 ns | **500.2 ns** | 1.14× | 122.0 MB/s | 0 B | 0 |
-| `BenchGetSmall64B` | 1.1 µs | **964.0 ns** | 1.14× | 63.3 MB/s | 112 B | 2 |
-| `BenchPutBatch64x256B` vs `64× Put(256B)` | 93.6 µs | **26.3 µs** | **3.56×** | **594.0 MB/s** | 0 B | 0 |
-| `BenchScanPrefixInto100of1000` vs `KeysWithPrefix` | 46.5 µs | **30.8 µs** | **1.51×** | - | 0 B | 0 |
-| `BenchOpenRecovery2000` (64 KiB buffered scan) | 1320.7 µs | **716.3 µs** | **1.84×** | - | 231.3 KB | 2039 |
-| `Compact` (2000 recs → 1000 live, `--opt speed`) | 2019.5 µs | **818.6 µs** | **2.47×** | - | - | - |
-| `BenchCrc32c1KB` (`core.cpu.Crc32cSlice`) | 108.4 ns | **106.0 ns** | 1.02× | **8.99 GB/s** | 0 B | 0 |
+| Benchmark | `0.2.9` Median | Throughput | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchIsClosed` (lock-free atomic) | **4.4 ns** | - | 0 B | 0 |
+| `BenchGetMissing` (negative lookup + lock) | **63.3 ns** | - | 0 B | 0 |
+| `BenchCrc32c1KB` (`core.cpu.Crc32cSlice`) | **118.0 ns** | **8.08 GB/s** | 0 B | 0 |
+| `BenchPutSmall64B` | **558.0 ns** | 109.4 MB/s | 0 B | 0 |
+| `BenchGetInto1KB` (zero-alloc read) | **867.5 ns** | **1.10 GB/s** | 0 B | 0 |
+| `BenchGetSmall64B` | **1.0 µs** | 59.1 MB/s | 111 B | 2 |
+| `BenchGet1KB` | **1.2 µs** | 836.9 MB/s | 1.0 KB | 2 |
+| `BenchPut1KB` | **1.3 µs** | 724.0 MB/s | 0 B | 0 |
+| `BenchPutBatch64x256B` | **30.5 µs** | **511.9 MB/s** | 0 B | 0 |
+| `BenchScanPrefixInto100of1000` | **43.3 µs** | - | 0 B | 0 |
+| `BenchOpenRecovery2000` (64 KiB buffered scan) | **805.9 µs** | - | 231.3 KB | 2039 |
 
 Note: hardware CRC32C (`core.cpu.Crc32cSlice`) is gated by `core.cpu.Has(.Sse42)` / `core.cpu.Has(.Crc32)`, falling back automatically to static `.rodata` slicing-by-4 scalar tables on other targets.
 

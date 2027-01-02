@@ -1,0 +1,172 @@
+//! S-grade durability, fail-closed corruption, read-only torn-tail, and batch atomicity tests.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS)
+
+import std.fs
+import std.path
+import std.testing
+import std.time
+
+fun KvSPath(t: ^testing.Test, name: String) -> String {
+	let root = t.TempDir()
+	path.Path.New(root).Join(name + "-" + time.NowNanos().ToString()).ToString()
+}
+
+fun KvSOk[T](t: ^testing.Test, r: T ! KvError, label: String) -> T {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": " + e.ToString())
+			panic "unreachable"
+		}
+	}
+}
+
+fun KvSErr[T](t: ^testing.Test, r: T ! KvError, label: String) -> KvError {
+	match r {
+		.Ok(_) => {
+			t.Fail(label + ": expected error but got Ok")
+			panic "unreachable"
+		}
+		.Err(e) => e
+	}
+}
+
+@Test
+fun TestSGradeMultiCycleTornTailRecoveryAndCompaction(t: ^testing.Test) {
+	let p = KvSPath(t, "multi_cycle_wal.kv")
+	let store0 = KvSOk(t, Open(p), "Open initial")
+	store0.Close()
+
+	// 5 consecutive cycles of write -> inject torn tail (varied cut offsets) -> reopen -> verify -> compact.
+	let cuts: List[I64] = [3, 14, HEADER_SIZE + 2, HEADER_SIZE + 9, HEADER_SIZE + 18]
+	var cycle: I64 = 0
+	for cycle < 5 {
+		let st = KvSOk(t, Open(p), "Open cycle")
+		var k: I64 = 0
+		for k < 20 {
+			let key = "c" + cycle.ToString() + ":k" + k.ToString()
+			let val = "val-" + cycle.ToString() + "-" + k.ToString()
+			KvSOk(t, st.PutString(key, val), "Put cycle key")
+			k += 1
+		}
+		KvSOk(t, st.Sync(), "Sync cycle")
+		st.Close()
+
+		let clean = match fs.ReadBytes(p) {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail("ReadBytes failed: " + e.ToString())
+				return
+			}
+		}
+		let torn = EncodeRecord(0u8, "torn:key:name".Bytes(), b"torn-value-payload-1234567890")
+		let cut = cuts[cycle]
+		let broken = List[U8].WithCapacity(clean.Len() + cut)
+		broken.AppendSlice(clean.AsSlice())
+		broken.AppendSlice(torn.AsSlice()[0..cut])
+		match fs.WriteBytes(p, broken.AsSlice()) {
+			.Ok(_) => .()
+			.Err(e) => t.Fail("WriteBytes torn failed: " + e.ToString())
+		}
+
+		// Read-only open must recover valid prefix in memory WITHOUT mutating the file on disk.
+		let ro = KvSOk(t, OpenWith(p, KvOptions.ReadOnly()), "ReadOnly open with torn tail")
+		let expectedCount = (cycle + 1) * 20
+		t.Equal(KvSOk(t, ro.Count(), "RO count"), expectedCount, "RO sees all committed keys")
+		t.Assert(!KvSOk(t, ro.Has("torn:key:name"), "RO has torn"), "RO ignores torn tail")
+		ro.Close()
+		let roSize = match fs.Stat(p) {
+			.Ok(m) => m.size
+			.Err(_) => 0
+		}
+		t.Equal(roSize, broken.Len(), "RO open does not mutate file on disk")
+
+		// Writable open truncates torn tail cleanly and allows compaction.
+		let rw = KvSOk(t, Open(p), "RW recover cycle")
+		t.Equal(KvSOk(t, rw.Count(), "RW count"), expectedCount, "RW recovers exact committed count")
+		t.Assert(!KvSOk(t, rw.Has("torn:key:name"), "RW has torn"), "RW drops torn record")
+		if cycle % 2 == 1 {
+			KvSOk(t, rw.Compact(), "Compact recovered store")
+		}
+		rw.Close()
+		cycle += 1
+	}
+
+	let finalStore = KvSOk(t, Open(p), "Open final")
+	t.Equal(KvSOk(t, finalStore.Count(), "final count"), 100, "all 100 committed keys across 5 cycles survived")
+	finalStore.Close()
+}
+
+@Test
+fun TestSGradeCorruptHeadersFailClosedWithoutMutation(t: ^testing.Test) {
+	// 1. Bad magic bytes
+	let p1 = KvSPath(t, "bad_magic.kv")
+	let rec1 = EncodeRecord(0u8, "k".Bytes(), b"v")
+	rec1[0] = 0x00u8
+	match fs.WriteBytes(p1, rec1.AsSlice()) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("write p1: " + e.ToString())
+	}
+	let e1 = KvSErr(t, Open(p1), "bad magic")
+	t.Equal(e1.kind, KvErrorKind.Corrupt, "bad magic returns Corrupt")
+
+	// 2. Reserved flag bit set (0x02)
+	let p2 = KvSPath(t, "bad_flags.kv")
+	let rec2 = EncodeRecord(0x02u8, "k".Bytes(), b"v")
+	match fs.WriteBytes(p2, rec2.AsSlice()) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("write p2: " + e.ToString())
+	}
+	let e2 = KvSErr(t, Open(p2), "reserved flag")
+	t.Equal(e2.kind, KvErrorKind.Corrupt, "reserved flag returns Corrupt")
+
+	// 3. Tombstone with non-empty value
+	let p3 = KvSPath(t, "bad_tomb_val.kv")
+	let rec3 = EncodeRecord(FLAG_TOMBSTONE, "k".Bytes(), b"illegal")
+	match fs.WriteBytes(p3, rec3.AsSlice()) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("write p3: " + e.ToString())
+	}
+	let e3 = KvSErr(t, Open(p3), "tombstone with value")
+	t.Equal(e3.kind, KvErrorKind.Corrupt, "tombstone with value returns Corrupt")
+
+	// 4. Declared value length exceeds configured maxValueBytes
+	let p4 = KvSPath(t, "oversized_val_hdr.kv")
+	let rec4 = EncodeRecord(0u8, "k".Bytes(), b"1234567890")
+	match fs.WriteBytes(p4, rec4.AsSlice()) {
+		.Ok(_) => .()
+		.Err(e) => t.Fail("write p4: " + e.ToString())
+	}
+	let e4 = KvSErr(t, OpenWith(p4, KvOptions.New(64, 4)), "exceeds maxValueBytes")
+	t.Equal(e4.kind, KvErrorKind.Corrupt, "oversized record fails closed with Corrupt")
+}
+
+@Test
+fun TestSGradePutBatchFailClosedAtomicityAndExactBoundaries(t: ^testing.Test) {
+	let p = KvSPath(t, "batch_atomic.kv")
+	let store = KvSOk(t, OpenWith(p, KvOptions.New(16, 8)), "Open bounded store")
+
+	// Exact boundary values: 16B key, 8B value, and 0B empty value succeed.
+	KvSOk(t, store.PutString("0123456789abcdef", "12345678"), "exact max key and value")
+	KvSOk(t, store.PutString("empty-val", ""), "empty value supported")
+
+	// +1 boundary rejections
+	let ek = KvSErr(t, store.PutString("0123456789abcdefX", "ok"), "key > maxKeyBytes")
+	t.Equal(ek.kind, KvErrorKind.KeyTooLarge, "key +1 rejected")
+	let ev = KvSErr(t, store.PutString("ok", "123456789"), "val > maxValueBytes")
+	t.Equal(ev.kind, KvErrorKind.ValueTooLarge, "val +1 rejected")
+
+	// PutStringBatch with invalid last entry must reject atomically without writing prior entries.
+	let badBatch: List[KvStringEntry] = [
+		KvStringEntry.New("b:1", "ok1"),
+		KvStringEntry.New("b:2", "ok2"),
+		KvStringEntry.New("", "bad-empty-key"),
+	]
+	let eb = KvSErr(t, store.PutStringBatch(badBatch.AsSlice()), "bad batch rejected")
+	t.Equal(eb.kind, KvErrorKind.InvalidKey, "empty key in batch returns InvalidKey")
+	t.Assert(!KvSOk(t, store.Has("b:1"), "b:1 not written"), "atomic batch did not leak b:1")
+	t.Assert(!KvSOk(t, store.Has("b:2"), "b:2 not written"), "atomic batch did not leak b:2")
+	t.Equal(KvSOk(t, store.Count(), "count unchanged"), 2, "only the 2 valid boundary keys exist")
+	store.Close()
+}

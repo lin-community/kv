@@ -27,7 +27,7 @@
 
 ```toml
 [dependencies]
-"lin-community/kv" = "0.2.8"
+"lin-community/kv" = "^0.2.9"
 ```
 
 要求 Lin `>=0.22.0`。
@@ -152,21 +152,21 @@ pub fun Main() -> I64 {
 
 ## 性能基准
 
-测于 Apple M6（`aarch64-macos`）、Lin `0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`（多记录 `0.2.4` vs `0.2.5` 对比使用 `--opt speed` 独立基准测得）：
+测于 Apple Silicon（`aarch64-macos`）、`Lin 0.22.0`，`lin bench --opt speed --time 100ms --samples 3 .`：
 
-| 基准 | `0.2.4` 基线 | `0.2.5` 优化后 | 提速 | 吞吐 | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchGetMissing`（负查询 + 锁） | 127.5 ns | **58.1 ns** | **2.19×** | - | 0 B | 0 |
-| `BenchIsClosed`（无锁原子读） | ~90 ns | **3.0 ns** | **~30×** | - | 0 B | 0 |
-| `BenchGetInto1KB`（零分配读） | 985 ns | **770.6 ns** | **1.28×** | **1.24 GB/s** | 0 B | 0 |
-| `BenchGet1KB` | 1.1 µs | **1.0 µs** | 1.10× | 956.9 MB/s | 1.0 KB | 2 |
-| `BenchPutSmall64B` | 567.8 ns | **500.2 ns** | 1.14× | 122.0 MB/s | 0 B | 0 |
-| `BenchGetSmall64B` | 1.1 µs | **964.0 ns** | 1.14× | 63.3 MB/s | 112 B | 2 |
-| `BenchPutBatch64x256B` 对比 `64× Put(256B)` | 93.6 µs | **26.3 µs** | **3.56×** | **594.0 MB/s** | 0 B | 0 |
-| `BenchScanPrefixInto100of1000` 对比 `KeysWithPrefix` | 46.5 µs | **30.8 µs** | **1.51×** | - | 0 B | 0 |
-| `BenchOpenRecovery2000`（64 KiB 缓冲恢复） | 1320.7 µs | **716.3 µs** | **1.84×** | - | 231.3 KB | 2039 |
-| `Compact`（2000 条 → 1000 存活，`--opt speed`） | 2019.5 µs | **818.6 µs** | **2.47×** | - | - | - |
-| `BenchCrc32c1KB`（`core.cpu.Crc32cSlice`） | 108.4 ns | **106.0 ns** | 1.02× | **8.99 GB/s** | 0 B | 0 |
+| 基准 | `0.2.9` 中位数 | 吞吐 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchIsClosed`（无锁原子读） | **4.4 ns** | - | 0 B | 0 |
+| `BenchGetMissing`（负查询 + 锁） | **63.3 ns** | - | 0 B | 0 |
+| `BenchCrc32c1KB`（`core.cpu.Crc32cSlice`） | **118.0 ns** | **8.08 GB/s** | 0 B | 0 |
+| `BenchPutSmall64B` | **558.0 ns** | 109.4 MB/s | 0 B | 0 |
+| `BenchGetInto1KB`（零分配读） | **867.5 ns** | **1.10 GB/s** | 0 B | 0 |
+| `BenchGetSmall64B` | **1.0 µs** | 59.1 MB/s | 111 B | 2 |
+| `BenchGet1KB` | **1.2 µs** | 836.9 MB/s | 1.0 KB | 2 |
+| `BenchPut1KB` | **1.3 µs** | 724.0 MB/s | 0 B | 0 |
+| `BenchPutBatch64x256B` | **30.5 µs** | **511.9 MB/s** | 0 B | 0 |
+| `BenchScanPrefixInto100of1000` | **43.3 µs** | - | 0 B | 0 |
+| `BenchOpenRecovery2000`（64 KiB 缓冲恢复） | **805.9 µs** | - | 231.3 KB | 2039 |
 
 说明：硬件加速 `core.cpu.Crc32cSlice` 由 `core.cpu.Has(.Sse42)` / `core.cpu.Has(.Crc32)` 保护，在其他目标上自动回退至静态 `.rodata` slicing-by-4 标量表。
 
